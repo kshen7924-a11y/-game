@@ -17,6 +17,7 @@ import {
   isHoldReachable,
   isStandingOnSpringHold,
   LEG_MAX_REACH,
+  pickBestLimbForHold,
   SHOULDER_HALF_W,
   TORSO_HEIGHT,
   updateClimberPhysics,
@@ -490,8 +491,8 @@ function isValidHandDynoTarget(
 ): boolean {
   if (climber.isFalling || climber.dynoFlight || hold.broken) return false;
   const limb = climber.limbs[limbId];
-  // Strictly hand-only and must target a higher hold meaningfully above torso
-  if (!limb.isHand) return false;
+  // Strictly hand-only, never targeting the same hold, and must target a higher hold meaningfully above torso
+  if (!limb.isHand || limb.holdId === hold.id) return false;
   if (hold.y > climber.torsoPos.y - DYNO_MIN_UPPER_DELTA_Y) return false;
   // Already reachable holds must always execute normal grabs, never Dyno
   if (evaluateHoldGrab(climber, limbId, hold).ok) return false;
@@ -617,17 +618,21 @@ function createInitialClimber(
   const loadout =
     LOADOUT_OPTIONS.find((l) => l.id === loadoutId) ?? LOADOUT_OPTIONS[1];
 
+  const usedIds = new Set<string>();
   const findNearest = (x: number, y: number): Hold => {
-    let best = world.holds[0];
+    let best: Hold | null = null;
     let bestD = Infinity;
     for (const h of world.holds) {
+      if (usedIds.has(h.id)) continue;
       const d = Math.hypot(h.x - x, h.y - y);
       if (d < bestD) {
         bestD = d;
         best = h;
       }
     }
-    return best;
+    const chosen = best ?? world.holds[0];
+    if (chosen) usedIds.add(chosen.id);
+    return chosen;
   };
 
   const lh = findNearest(-22, -64);
@@ -1778,11 +1783,19 @@ export default function App() {
 
   const handleRecenterPelvis = useCallback(() => {
     const climber = climberRef.current;
-    if (phaseRef.current !== 'PLAYING' || climber.isFalling || climber.dynoFlight) return;
+    if (
+      phaseRef.current !== 'PLAYING' ||
+      introCutsceneRef.current.active ||
+      climber.isFalling ||
+      climber.dynoFlight
+    ) {
+      return;
+    }
     climber.pelvisOffset = { x: 0, y: 0 };
     climber.leanBias = 0;
     manualPelvisTimerRef.current = 0;
     pelvisControlLockedRef.current = false;
+    explicitControlNodeRef.current = null;
     setSelectedControlNode(lockedLimbRef.current);
     soundEngine.playLimbTick();
     triggerHapticPreset('tick');
@@ -1797,7 +1810,13 @@ export default function App() {
 
   const handleSelectControlNode = useCallback(
     (node: ControlNodeId) => {
-      if (phaseRef.current !== 'PLAYING' || isReadingRouteRef.current) return;
+      if (
+        phaseRef.current !== 'PLAYING' ||
+        isReadingRouteRef.current ||
+        introCutsceneRef.current.active
+      ) {
+        return;
+      }
       const climber = climberRef.current;
       if (climber.isFalling || climber.dynoFlight) return;
       soundEngine.playLimbTick();
@@ -1834,53 +1853,12 @@ export default function App() {
     setNearbyFootStepHint(null);
   }, []);
 
-  useEffect(() => {
-    return () => {
-      if (footStepHintTimerRef.current) {
-        window.clearTimeout(footStepHintTimerRef.current);
-        footStepHintTimerRef.current = null;
-      }
-    };
-  }, []);
-
-  const handleReleaseLimb = useCallback(
-    (limbId: LimbId) => {
-      if (phaseRef.current !== 'PLAYING' || isReadingRouteRef.current) return;
-      const climber = climberRef.current;
-      if (climber.isFalling || climber.dynoFlight) return;
+  const scanNearbyFootStepHint = useCallback(
+    (climber: ClimberState, limbId: LimbId, releasedFromHoldId: string | null) => {
       const limb = climber.limbs[limbId];
-      if (!limb.holdId) return;
-
-      const otherAnchored = (['leftHand', 'rightHand', 'leftFoot', 'rightFoot'] as LimbId[]).filter(
+      const remainingFeet = (['leftFoot', 'rightFoot'] as LimbId[]).filter(
         (id) => id !== limbId && climber.limbs[id].holdId !== null
       );
-      const otherHands = otherAnchored.filter((id) => climber.limbs[id].isHand);
-      if (!climber.isResting && (otherAnchored.length < 2 || otherHands.length === 0)) {
-        showBanner('至少需保留 2 个支点且包含 1 只手才能独立松开', 1500);
-        return;
-      }
-
-      const releasedFromHoldId = limb.holdId;
-      limb.holdId = null;
-      limb.isDragging = false;
-      limb.reachT = 1;
-      explicitControlNodeRef.current = null;
-      // Vertical velocity delta absorbed by overdamped physics solver (zero release spike)
-      climber.torsoVel.y = Math.min(POINTER_RELEASE_MAX_TORSO_VY, Math.max(0, climber.torsoVel.y));
-      climber.torsoVel.x = Math.max(-32, Math.min(32, climber.torsoVel.x + (limb.isLeft ? 4 : -4)));
-      soundEngine.playLimbTick();
-      triggerHapticPreset('tick');
-      reachableIdsRef.current = getReachableHoldIds(
-        climber,
-        worldRef.current.holds,
-        lockedLimbRef.current
-      );
-      stallTimerRef.current = 0;
-      advanceAdvancedTutorial('release');
-
-      // When releasing a foot and leaving exactly 1 supporting foot, run an ultra-short-range scan
-      // for a nearby suitable foothold and surface a gentle HUD breathing-light prompt.
-      const remainingFeet = otherAnchored.filter((id) => !climber.limbs[id].isHand);
       if (!limb.isHand && remainingFeet.length === 1) {
         const NEARBY_FOOT_HOLD_SCAN_RADIUS = 56;
         const otherFootHoldId = climber.limbs[remainingFeet[0]].holdId;
@@ -1922,22 +1900,92 @@ export default function App() {
             setNearbyFootStepHint(null);
             footStepHintTimerRef.current = null;
           }, 4500);
-        } else {
-          clearNearbyFootStepHint();
+          return;
         }
-      } else {
-        clearNearbyFootStepHint();
       }
+      clearNearbyFootStepHint();
+    },
+    [clearNearbyFootStepHint]
+  );
+
+  useEffect(() => {
+    return () => {
+      if (footStepHintTimerRef.current) {
+        window.clearTimeout(footStepHintTimerRef.current);
+        footStepHintTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleReleaseLimb = useCallback(
+    (limbId: LimbId) => {
+      if (
+        phaseRef.current !== 'PLAYING' ||
+        isReadingRouteRef.current ||
+        introCutsceneRef.current.active
+      ) {
+        return;
+      }
+      const climber = climberRef.current;
+      if (climber.isFalling || climber.dynoFlight) return;
+      const limb = climber.limbs[limbId];
+      if (!limb.holdId) return;
+
+      const otherAnchored = (['leftHand', 'rightHand', 'leftFoot', 'rightFoot'] as LimbId[]).filter(
+        (id) => id !== limbId && climber.limbs[id].holdId !== null
+      );
+      const otherHands = otherAnchored.filter((id) => climber.limbs[id].isHand);
+      if (!climber.isResting && (otherAnchored.length < 2 || otherHands.length === 0)) {
+        showBanner('至少需保留 2 个支点且包含 1 只手才能独立松开', 1500);
+        return;
+      }
+
+      if (activeLimbDragRef.current?.limbId === limbId) {
+        activeLimbDragRef.current = null;
+        setActiveDragReason(null);
+      }
+      if (dynoChargeRef.current?.limbId === limbId) {
+        dynoChargeRef.current = null;
+        dynoFullNotifiedRef.current = false;
+      }
+
+      const releasedFromHoldId = limb.holdId;
+      limb.holdId = null;
+      limb.isDragging = false;
+      limb.reachT = 1;
+      explicitControlNodeRef.current = null;
+      // Vertical velocity delta absorbed by overdamped physics solver (zero release spike)
+      climber.torsoVel.y = Math.min(POINTER_RELEASE_MAX_TORSO_VY, Math.max(0, climber.torsoVel.y));
+      climber.torsoVel.x = Math.max(-32, Math.min(32, climber.torsoVel.x + (limb.isLeft ? 4 : -4)));
+      soundEngine.playLimbTick();
+      triggerHapticPreset('tick');
+      reachableIdsRef.current = getReachableHoldIds(
+        climber,
+        worldRef.current.holds,
+        lockedLimbRef.current
+      );
+      stallTimerRef.current = 0;
+      advanceAdvancedTutorial('release');
+
+      // When releasing a foot and leaving exactly 1 supporting foot, run an ultra-short-range scan
+      // for a nearby suitable foothold and surface a gentle HUD breathing-light prompt.
+      scanNearbyFootStepHint(climber, limbId, releasedFromHoldId);
 
       showBanner(`${limb.label} 已独立松开`, 1300);
       setHudTick((t) => t + 1);
     },
-    [advanceAdvancedTutorial, clearNearbyFootStepHint, showBanner]
+    [advanceAdvancedTutorial, scanNearbyFootStepHint, showBanner]
   );
 
   const handleSetLeanBias = useCallback(
     (bias: -1 | 0 | 1) => {
-      if (phaseRef.current !== 'PLAYING' || isReadingRouteRef.current) return;
+      if (
+        phaseRef.current !== 'PLAYING' ||
+        isReadingRouteRef.current ||
+        introCutsceneRef.current.active
+      ) {
+        return;
+      }
       const climber = climberRef.current;
       if (climber.isFalling || climber.dynoFlight) return;
       climber.leanBias = bias;
@@ -2163,7 +2211,18 @@ export default function App() {
             (a, b) => climber.limbs[b].strain - climber.limbs[a].strain
           )[0];
 
+    if (activeLimbDragRef.current) {
+      climber.limbs[activeLimbDragRef.current.limbId].isDragging = false;
+      activeLimbDragRef.current = null;
+      setActiveDragReason(null);
+    }
+    dynoChargeRef.current = null;
+    dynoFullNotifiedRef.current = false;
+    explicitControlNodeRef.current = null;
+
     climber.limbs[targetHand].holdId = null;
+    climber.limbs[targetHand].isDragging = false;
+    climber.limbs[targetHand].reachT = 1;
     // Absorb vertical shake-out delta cleanly via physics solver (zero sudden velocity kick)
     climber.torsoVel.y = Math.min(POINTER_RELEASE_MAX_TORSO_VY, Math.max(0, climber.torsoVel.y));
     climber.torsoVel.x = Math.max(
@@ -2302,19 +2361,38 @@ export default function App() {
     const nearby = worldRef.current.holds
       .filter((h) => !h.broken && !h.isDecoy && Math.hypot(h.x - cpX, h.y - (cpY - 40)) < 115)
       .sort((a, b) => a.y - b.y);
-    const pool = nearby.length >= 2
-      ? nearby
-      : worldRef.current.holds
-          .filter((h) => !h.broken && Math.hypot(h.x - cpX, h.y - (cpY - 40)) < 125)
-          .sort((a, b) => a.y - b.y);
+    const pool =
+      nearby.length >= 4
+        ? nearby
+        : worldRef.current.holds
+            .filter((h) => !h.broken && Math.hypot(h.x - cpX, h.y - (cpY - 40)) < 155)
+            .sort((a, b) => a.y - b.y);
+    const fullPool =
+      pool.length >= 4
+        ? pool
+        : [...worldRef.current.holds]
+            .filter((h) => !h.broken)
+            .sort(
+              (a, b) =>
+                Math.hypot(a.x - cpX, a.y - (cpY - 40)) - Math.hypot(b.x - cpX, b.y - (cpY - 40))
+            )
+            .slice(0, 4)
+            .sort((a, b) => a.y - b.y);
 
-    const topPair = pool.slice(0, 2).sort((a, b) => a.x - b.x);
-    const botCandidates = pool.length >= 4 ? pool.slice(pool.length - 2) : pool.slice(Math.max(0, pool.length - 2));
+    const topPair = fullPool.slice(0, 2).sort((a, b) => a.x - b.x);
+    const usedRespawnIds = new Set(topPair.map((h) => h.id));
+    const remainingPool = fullPool.filter((h) => !usedRespawnIds.has(h.id));
+    const botCandidates =
+      remainingPool.length >= 2
+        ? remainingPool.slice(remainingPool.length - 2)
+        : remainingPool.length === 1
+          ? [remainingPool[0], topPair[1] ?? topPair[0]]
+          : fullPool.slice(Math.max(0, fullPool.length - 2));
     const botPair = [...botCandidates].sort((a, b) => a.x - b.x);
     const lh = topPair[0] ?? worldRef.current.holds[0];
-    const rh = topPair[1] ?? topPair[0] ?? worldRef.current.holds[1] ?? lh;
+    const rh = topPair[1] ?? worldRef.current.holds[1] ?? lh;
     const lf = botPair[0] ?? lh;
-    const rf = botPair[1] ?? botPair[0] ?? rh;
+    const rf = botPair[1] ?? rh;
 
     climber.torsoPos = { x: cpX, y: cpY - 40 };
     fallStartYRef.current = cpY - 40;
@@ -2322,6 +2400,8 @@ export default function App() {
     climber.torsoVel = { x: 0, y: 0 };
     lastSafeTorsoVelYRef.current = 0;
     ropeCatchTimeRef.current = 0;
+    climber.leanAngle = 0;
+    climber.lookAngle = 0;
     climber.leanBias = 0;
     climber.pelvisOffset = { x: 0, y: 0 };
     climber.hipTwist = 0;
@@ -2329,11 +2409,16 @@ export default function App() {
     climber.stamina = 100;
     climber.health = 90;
     climber.isFalling = false;
+    climber.isResting = true;
+    climber.isStemming = false;
     climber.dynoFlight = null;
     climber.ropeCatch = null;
     climber.isShakingOut = false;
     climber.flowCombo = 0;
     climber.swingBoostTimer = 0;
+    introCutsceneRef.current.active = false;
+    setIntroElapsed(null);
+    microWindowRef.current = null;
     manualPelvisTimerRef.current = 0;
     flowComboRef.current = 0;
     lastMoveElapsedRef.current = -10;
@@ -2380,6 +2465,7 @@ export default function App() {
         startPos: { x: targetHold.x, y: targetHold.y },
         reachT: 1,
         holdId: targetHold.id,
+        load: 0,
         strain: 0,
         jitter: { x: 0, y: 0 },
         isDragging: false,
@@ -2600,10 +2686,12 @@ export default function App() {
       }
 
       if (!selected) {
+        const autoLimb = pickBestLimbForHold(climber, closestHold, null);
+        const autoEval = evaluateHoldGrab(climber, autoLimb, closestHold);
         return {
           hold: closestHold,
-          suggestedLimb: 'rightHand',
-          reachable: false,
+          suggestedLimb: autoLimb,
+          reachable: autoEval.ok,
           dynoEligible: false,
           stabilityHint: showHints ? `${describeHold(closestHold)}` : '',
           worldPos,
@@ -2849,6 +2937,16 @@ export default function App() {
         return launchValidatedDyno(limbId, hold, options.dynoCharge);
       }
 
+      // Same-hold no-op guard: cleanly snap limb back without farming moves, combo, stamina, or errors
+      const targetLimb = climber.limbs[limbId];
+      if (targetLimb.holdId === hold.id && !hold.broken) {
+        targetLimb.pos = { x: hold.x, y: hold.y };
+        targetLimb.targetPos = { x: hold.x, y: hold.y };
+        targetLimb.reachT = 1;
+        explicitControlNodeRef.current = null;
+        return true;
+      }
+
       const evalRes = evaluateHoldGrab(climber, limbId, hold);
       statsRef.current.keyActionAttempts += 1;
       if (!evalRes.ok) {
@@ -2947,7 +3045,7 @@ export default function App() {
       // Dynamic Move 1: High-Step Technique (pure stamina & hand-strain relief, zero upward Impulse Y)
       const isHighStepSurge =
         !limb.isHand &&
-        hold.y <= climber.torsoPos.y + 4 &&
+        hold.y <= climber.torsoPos.y + 18 &&
         limb.startPos.y - hold.y >= HIGH_STEP_MIN_LIFT_PX &&
         nowElapsed - lastHighStepElapsedRef.current >= HIGH_STEP_COOLDOWN_SEC &&
         (hold.type === 'jug' || hold.type === 'ledge' || hold.type === 'spring');
@@ -3323,6 +3421,12 @@ export default function App() {
       } catch {
         // Ignore capture errors on synthetic events
       }
+      if (pelvisControlLockedRef.current || explicitControlNodeRef.current === 'pelvis') {
+        pelvisControlLockedRef.current = false;
+        explicitControlNodeRef.current = null;
+        setSelectedControlNode(lockedLimbRef.current);
+      }
+
       peekPointerIdRef.current = e.pointerId;
       pointerDownPosRef.current = { x: e.clientX, y: e.clientY };
       isDraggingPeekRef.current = false;
@@ -3606,6 +3710,8 @@ export default function App() {
         let bestD = snapRadius;
         for (const h of worldRef.current.holds) {
           if (h.broken) continue;
+          // Once moved out under 2-point protection, don't magnetically fight to stick back to origin hold
+          if (drag.hasMovedOut && limb.holdId === h.id) continue;
           const d = Math.hypot(h.x - aimWorldPos.x, h.y - aimWorldPos.y);
           if (d < bestD) {
             bestD = d;
@@ -3877,6 +3983,7 @@ export default function App() {
           triggerHapticPreset('tick');
           stallTimerRef.current = 0;
           advanceAdvancedTutorial('release');
+          scanNearbyFootStepHint(climber, drag.limbId, drag.originHoldId);
         }
         handleSelectLimb(null);
         hoverRef.current = null;
@@ -3960,6 +4067,7 @@ export default function App() {
       handleRecenterPelvis,
       handleReleaseLimb,
       handleSelectLimb,
+      scanNearbyFootStepHint,
       screenToWorld,
       showBanner,
       spawnParticles,
@@ -4581,6 +4689,9 @@ export default function App() {
           if (dynoChargeRef.current) {
             const charge = dynoChargeRef.current;
             const curDrag = activeLimbDragRef.current;
+            const dynoDriftLimit = curDrag?.isTouch
+              ? Math.max(DYNO_AIM_DRIFT_LIMIT_PX, 62)
+              : DYNO_AIM_DRIFT_LIMIT_PX;
             const chargeValid =
               !isDraggingPeekRef.current &&
               !climber.isFalling &&
@@ -4591,7 +4702,7 @@ export default function App() {
               curDrag.limbId === charge.limbId &&
               curDrag.snappedHold?.id === charge.hold.id &&
               curDrag.aimWorldPos !== undefined &&
-              dist(curDrag.aimWorldPos, charge.hold) <= DYNO_AIM_DRIFT_LIMIT_PX &&
+              dist(curDrag.aimWorldPos, charge.hold) <= dynoDriftLimit &&
               isValidHandDynoTarget(climber, holdsMapRef.current, charge.limbId, charge.hold);
             if (!chargeValid) {
               dynoChargeRef.current = null;
@@ -4911,6 +5022,18 @@ export default function App() {
             }
 
             if (phys.slippedLimb) {
+              if (activeLimbDragRef.current?.limbId === phys.slippedLimb) {
+                climber.limbs[phys.slippedLimb].isDragging = false;
+                activeLimbDragRef.current = null;
+                setActiveDragReason(null);
+              }
+              if (dynoChargeRef.current?.limbId === phys.slippedLimb) {
+                dynoChargeRef.current = null;
+                dynoFullNotifiedRef.current = false;
+              }
+              if (!climber.limbs[phys.slippedLimb].isHand) {
+                clearNearbyFootStepHint();
+              }
               statsRef.current.keyActionErrors += 1;
               soundEngine.playSlip();
               soundEngine.playBreath(0.78, 'gasp', climberGenderRef.current);
@@ -5006,14 +5129,27 @@ export default function App() {
             }
 
             if (phys.triggeredFall) {
-              // Immediately cancel any active pointer drag or dyno charge so falling state stays pristine
+              // Immediately cancel any active pointer drag, disambiguation, peek, or dyno charge so falling state stays pristine
               if (activeLimbDragRef.current) {
                 climber.limbs[activeLimbDragRef.current.limbId].isDragging = false;
                 activeLimbDragRef.current = null;
                 setActiveDragReason(null);
               }
               activePelvisDragRef.current = null;
+              pendingLimbDisambigRef.current = null;
+              explicitControlNodeRef.current = null;
+              pelvisControlLockedRef.current = false;
+              lockedLimbRef.current = null;
+              setSelectedControlNode(null);
+              peekPointerIdRef.current = null;
+              pointerDownPosRef.current = null;
+              isDraggingPeekRef.current = false;
+              hoverRef.current = null;
+              setHoverInfo(null);
+              lastLimbTapRef.current = null;
               dynoChargeRef.current = null;
+              dynoFullNotifiedRef.current = false;
+              clearNearbyFootStepHint();
               (['leftHand', 'rightHand', 'leftFoot', 'rightFoot'] as LimbId[]).forEach((id) => {
                 climber.limbs[id].isDragging = false;
               });
@@ -5742,6 +5878,7 @@ export default function App() {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (phaseRef.current !== 'PLAYING') return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       const key = e.key.toLowerCase();
 
@@ -5776,13 +5913,17 @@ export default function App() {
           handleUndoBetaPin();
         }
       } else if (key === '1' || key === 'q') {
-        handleSelectLimb('leftHand');
+        const c = climberRef.current;
+        if (!c.isFalling && !c.dynoFlight) handleSelectLimb('leftHand');
       } else if (key === '2' || key === 'e') {
-        handleSelectLimb('rightHand');
+        const c = climberRef.current;
+        if (!c.isFalling && !c.dynoFlight) handleSelectLimb('rightHand');
       } else if (key === '3' || key === 'a') {
-        handleSelectLimb('leftFoot');
+        const c = climberRef.current;
+        if (!c.isFalling && !c.dynoFlight) handleSelectLimb('leftFoot');
       } else if (key === '4' || key === 'd') {
-        handleSelectLimb('rightFoot');
+        const c = climberRef.current;
+        if (!c.isFalling && !c.dynoFlight) handleSelectLimb('rightFoot');
       } else if (key === 'backspace' || key === 'delete') {
         if (lockedLimbRef.current) {
           e.preventDefault();
@@ -5790,10 +5931,14 @@ export default function App() {
         }
       } else if (key === 'escape' || key === 'tab') {
         e.preventDefault();
+        explicitControlNodeRef.current = null;
+        pelvisControlLockedRef.current = false;
         handleSelectLimb(null);
       } else if (key === 'arrowleft' || key === 'z') {
+        if (key === 'arrowleft') e.preventDefault();
         handleSetLeanBias(-1);
       } else if (key === 'arrowup' || key === 'w') {
+        if (key === 'arrowup') e.preventDefault();
         const c = climberRef.current;
         if (!c.isFalling && !c.dynoFlight) {
           c.pelvisOffset = clampPelvisOffset({ x: c.pelvisOffset.x, y: c.pelvisOffset.y - 14 });
@@ -5816,12 +5961,14 @@ export default function App() {
           setHudTick((t) => t + 1);
         }
       } else if (key === 'arrowdown' || key === 'x') {
+        if (key === 'arrowdown') e.preventDefault();
         const c = climberRef.current;
         if (!c.isFalling && !c.dynoFlight) {
           c.pelvisOffset.y = 0;
           handleSetLeanBias(0);
         }
       } else if (key === 'arrowright' || key === 'c') {
+        if (key === 'arrowright') e.preventDefault();
         handleSetLeanBias(1);
       } else if (key === 'f') {
         handlePlacePiton();
@@ -5957,7 +6104,9 @@ export default function App() {
                 : hoverInfo?.hold
                   ? hoverInfo.reachable || hoverInfo.dynoEligible
                     ? 'cursor-pointer'
-                    : 'cursor-not-allowed'
+                    : selectedControlNode && selectedControlNode !== 'pelvis'
+                      ? 'cursor-not-allowed'
+                      : 'cursor-crosshair'
                   : 'cursor-crosshair'
             : 'cursor-default'
         }`}
@@ -6144,7 +6293,10 @@ export default function App() {
             setSelectedRouteId(id);
             const r = getRouteById(id);
             preloadArtPackForRoute(r);
-            worldRef.current = generateMountain(r);
+            const nextWorld = generateMountain(r);
+            worldRef.current = nextWorld;
+            holdsMapRef.current = new Map(nextWorld.holds.map((h) => [h.id, h]));
+            climberRef.current = createInitialClimber(nextWorld, selectedLoadoutRef.current);
           }}
           onSelectLoadout={setSelectedLoadout}
           onSelectSkin={setSelectedSkin}

@@ -331,6 +331,16 @@ export function evaluateHoldGrab(
     };
   }
 
+  if (climber.limbs[limbId].holdId === hold.id) {
+    return {
+      ok: false,
+      reason: '当前肢体已抓握该岩点',
+      geometricOk: false,
+      mechanicalOk: false,
+      estimatedLoad: 0,
+    };
+  }
+
   const isHand = limbId === 'leftHand' || limbId === 'rightHand';
   const isLeft = limbId === 'leftHand' || limbId === 'leftFoot';
   const anchoredOtherLimbs = (Object.keys(climber.limbs) as LimbId[]).filter(
@@ -678,6 +688,7 @@ export function getReachableHoldIds(
       continue;
     }
     const limb = pickBestLimbForHold(climber, h, lockedLimb);
+    if (climber.limbs[limb].holdId === h.id) continue;
     if (isHoldReachable(climber, limb, h)) {
       set.add(h.id);
     }
