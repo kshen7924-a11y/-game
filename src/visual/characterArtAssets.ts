@@ -8,6 +8,7 @@ import {
   TORSO_HEIGHT,
 } from '../game/ik';
 import { ClimberGender, ClimberSkinId, Vec2 } from '../game/types';
+import { loadPlatformImage } from '../platform/runtime';
 import { AssetRegistry } from './AssetRegistry';
 
 /**
@@ -308,28 +309,7 @@ AssetRegistry.subscribe((scope) => {
 });
 
 function loadCharacterImage(url: string, onReady: (img: HTMLImageElement) => void): void {
-  if (typeof Image === 'undefined') return;
-  const img = new Image();
-  img.decoding = 'async';
-  let settled = false;
-  const finish = () => {
-    if (settled) return;
-    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-      settled = true;
-      onReady(img);
-    }
-  };
-  img.onload = () => {
-    if (typeof img.decode === 'function') {
-      img.decode().then(finish).catch(finish);
-    } else {
-      finish();
-    }
-  };
-  img.src = url;
-  if (img.complete && img.naturalWidth > 0) {
-    finish();
-  }
+  loadPlatformImage(url, onReady);
 }
 
 /**

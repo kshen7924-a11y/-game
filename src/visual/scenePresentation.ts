@@ -1,5 +1,6 @@
 import { CameraState, GamePhase } from '../game/types';
 import { MountainWorld } from '../game/mountain';
+import { getImageLikeHeight, getImageLikeWidth } from '../platform/runtime';
 import { DecodedArtPack } from './artPackAssets';
 import { RouteArtTheme } from './routeArtThemes';
 import { DecodedVfxPack, drawVfxSprite } from './vfxArtAssets';
@@ -591,7 +592,7 @@ export function drawArtPackWorldScene(
             pack.summitNearImg,
             0,
             0,
-            pack.summitNearImg.naturalWidth,
+            getImageLikeWidth(pack.summitNearImg),
             12,
             colX,
             skyTopY,
@@ -605,8 +606,8 @@ export function drawArtPackWorldScene(
 
   // B. Seamless vertically-looping route-themed climbing wall (02) clipped strictly below summit crest
   if (wallTile) {
-    const tileW = wallTile instanceof HTMLCanvasElement ? wallTile.width : wallTile.naturalWidth;
-    const tileH = wallTile instanceof HTMLCanvasElement ? wallTile.height : wallTile.naturalHeight;
+    const tileW = getImageLikeWidth(wallTile);
+    const tileH = getImageLikeHeight(wallTile);
     const tileWorldH = plateWorldW * (tileH / Math.max(1, tileW));
 
     const firstTileIdx = Math.floor(
@@ -656,9 +657,9 @@ export function drawArtPackWorldScene(
 
     const grainImg = pack.wallDetailOverlayImg;
     const grainAlpha = pack.urls.atmosphereGrade?.wallGrainOpacity ?? 0.24;
-    if (grainImg && grainImg.naturalWidth > 0 && grainAlpha > 0.005) {
+    if (grainImg && getImageLikeWidth(grainImg) > 0 && grainAlpha > 0.005) {
       const gTileWorldH =
-        plateWorldW * (grainImg.naturalHeight / Math.max(1, grainImg.naturalWidth));
+        plateWorldW * (getImageLikeHeight(grainImg) / Math.max(1, getImageLikeWidth(grainImg)));
       ctx.save();
       ctx.globalAlpha *= Math.min(0.45, grainAlpha);
       for (let col = minCol; col <= maxCol; col++) {
@@ -809,7 +810,9 @@ export function drawSummitWideEndingOverlay(
 ): void {
   const alpha = computeSummitWideDissolveAlpha(phase, summitProgress, trailPlaybackProgress);
   const wideImg = pack.wideEndingImg;
-  const hasWideImg = Boolean(wideImg && wideImg.naturalWidth > 0 && wideImg.naturalHeight > 0);
+  const wideW = getImageLikeWidth(wideImg);
+  const wideH = getImageLikeHeight(wideImg);
+  const hasWideImg = Boolean(wideImg && wideW > 0 && wideH > 0);
   const quoteVeilT =
     phase === 'SUMMIT' && trailPlaybackProgress === null
       ? smootherstep((summitProgress - 0.84) / 0.15)
@@ -829,8 +832,7 @@ export function drawSummitWideEndingOverlay(
 
   const theme = pack.routeTheme;
   const { wideFocalX, wideFocalY, wideDissolveStartScale } = pack.urls.metrics;
-  const imgAspect =
-    hasWideImg && wideImg ? wideImg.naturalWidth / wideImg.naturalHeight : 9 / 16;
+  const imgAspect = hasWideImg ? wideW / wideH : 9 / 16;
   const restGeo = computeWideRestingGeometry(width, height, imgAspect, wideFocalX, wideFocalY);
 
   // Match the exact optical pullRatio used by computeSummitOpticalTargets so camera.zoom / finalPanoramicZoom === wideScale

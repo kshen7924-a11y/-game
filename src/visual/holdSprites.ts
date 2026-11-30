@@ -1,4 +1,5 @@
 import { ClimberState, Hold } from '../game/types';
+import { getImageLikeHeight, getImageLikeWidth } from '../platform/runtime';
 import { DecodedArtPack } from './artPackAssets';
 
 /**
@@ -186,14 +187,8 @@ export function drawArtPackHold(opts: HoldSpriteRenderContext): boolean {
   const rawImg = specialImg ?? pack.holdImgs[spriteIdx];
   const themedCanvas = !specialImg ? pack.routeHoldCanvases[spriteIdx] : null;
   const imgSource: HTMLImageElement | HTMLCanvasElement | null = themedCanvas ?? rawImg;
-  const srcW =
-    imgSource instanceof HTMLCanvasElement
-      ? imgSource.width
-      : imgSource?.naturalWidth ?? 0;
-  const srcH =
-    imgSource instanceof HTMLCanvasElement
-      ? imgSource.height
-      : imgSource?.naturalHeight ?? 0;
+  const srcW = getImageLikeWidth(imgSource);
+  const srcH = getImageLikeHeight(imgSource);
   if (!imgSource || srcW <= 0 || srcH <= 0) {
     return false;
   }
@@ -268,7 +263,7 @@ export function drawArtPackHold(opts: HoldSpriteRenderContext): boolean {
   // 2B. Cairn-style Tactile Hold State Overlays (chalk smudges, rain wetness, 3-stage rock fractures)
   const overlaySize = r * 2.25;
   const drawOverlay = (overlayImg: HTMLImageElement | null | undefined, alpha = 1) => {
-    if (!overlayImg || overlayImg.naturalWidth <= 0) return;
+    if (!overlayImg || getImageLikeWidth(overlayImg) <= 0) return;
     ctx.save();
     ctx.globalAlpha *= alpha;
     ctx.drawImage(overlayImg, -overlaySize * 0.5, -overlaySize * 0.5, overlaySize, overlaySize);

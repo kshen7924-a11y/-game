@@ -1,4 +1,9 @@
 import { RouteId } from '../game/types';
+import {
+  createPlatformOffscreenCanvas,
+  getImageLikeHeight,
+  getImageLikeWidth,
+} from '../platform/runtime';
 import { VisualAtmosphereGrade } from './artPackAssets';
 import { ROUTE_SUMMIT_IMAGES } from './summitEndingImages';
 
@@ -637,12 +642,10 @@ export function buildRouteThemedWallTile(
   baseSeamlessTile: HTMLCanvasElement,
   theme: RouteArtTheme
 ): HTMLCanvasElement {
-  if (typeof document === 'undefined') return baseSeamlessTile;
-  const w = baseSeamlessTile.width;
-  const h = baseSeamlessTile.height;
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
+  const w = getImageLikeWidth(baseSeamlessTile);
+  const h = getImageLikeHeight(baseSeamlessTile);
+  const canvas = createPlatformOffscreenCanvas(w, h);
+  if (!canvas) return baseSeamlessTile;
   const ctx = canvas.getContext('2d');
   if (!ctx) return baseSeamlessTile;
 
@@ -924,14 +927,12 @@ export function buildRouteThemedHoldCanvas(
   baseImg: HTMLImageElement,
   theme: RouteArtTheme
 ): HTMLCanvasElement | null {
-  if (typeof document === 'undefined') return null;
-  const w = baseImg.naturalWidth;
-  const h = baseImg.naturalHeight;
+  const w = getImageLikeWidth(baseImg);
+  const h = getImageLikeHeight(baseImg);
   if (w <= 0 || h <= 0) return null;
 
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
+  const canvas = createPlatformOffscreenCanvas(w, h);
+  if (!canvas) return null;
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
 

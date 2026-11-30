@@ -1,4 +1,10 @@
 import { RouteConfig, RouteId } from '../game/types';
+import {
+  createPlatformOffscreenCanvas,
+  getImageLikeHeight,
+  getImageLikeWidth,
+  loadPlatformImage,
+} from '../platform/runtime';
 import { AssetRegistry, ORDERED_HOLD_KEYS } from './AssetRegistry';
 import {
   buildRouteThemedHoldCanvas,
@@ -340,11 +346,7 @@ AssetRegistry.subscribe((scope) => {
 });
 
 function createOffscreenCanvas(w: number, h: number): HTMLCanvasElement | null {
-  if (typeof document === 'undefined') return null;
-  const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  return c;
+  return createPlatformOffscreenCanvas(w, h);
 }
 
 /**
@@ -353,8 +355,8 @@ function createOffscreenCanvas(w: number, h: number): HTMLCanvasElement | null {
  * seam falls between adjacent rows of the original painting (zero visible horizontal seam).
  */
 function buildSeamlessWallTile(wallImg: HTMLImageElement): HTMLCanvasElement | null {
-  const w = wallImg.naturalWidth;
-  const h = wallImg.naturalHeight;
+  const w = getImageLikeWidth(wallImg);
+  const h = getImageLikeHeight(wallImg);
   if (w <= 0 || h <= 0) return null;
 
   const overlap = Math.max(64, Math.round(h * 0.16));
@@ -398,8 +400,8 @@ function buildFeatheredPlate(
   topFeatherRatio: number,
   bottomFeatherRatio: number
 ): HTMLCanvasElement | null {
-  const w = img instanceof HTMLCanvasElement ? img.width : img.naturalWidth;
-  const h = img instanceof HTMLCanvasElement ? img.height : img.naturalHeight;
+  const w = getImageLikeWidth(img);
+  const h = getImageLikeHeight(img);
   if (w <= 0 || h <= 0) return null;
 
   const canvas = createOffscreenCanvas(w, h);
@@ -438,31 +440,7 @@ function loadAndDecodeImage(
   url: string,
   onReady: (img: HTMLImageElement) => void
 ): void {
-  if (typeof Image === 'undefined') return;
-  const img = new Image();
-  img.decoding = 'async';
-  let settled = false;
-  const finish = () => {
-    if (settled) return;
-    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-      settled = true;
-      onReady(img);
-    }
-  };
-  img.onload = () => {
-    if (typeof img.decode === 'function') {
-      img
-        .decode()
-        .then(finish)
-        .catch(finish);
-    } else {
-      finish();
-    }
-  };
-  img.src = url;
-  if (img.complete && img.naturalWidth > 0) {
-    finish();
-  }
+  loadPlatformImage(url, onReady);
 }
 
 export function getDecodedArtPack(packId: ArtPackId, routeId?: RouteId): DecodedArtPack {
@@ -536,7 +514,10 @@ export function getDecodedArtPack(packId: ArtPackId, routeId?: RouteId): Decoded
       // THEN feather top 18% & bottom 5% so edges blend invisibly into the climbing wall.
       let startSource: HTMLImageElement | HTMLCanvasElement = img;
       if (targetPack.routeTheme && !targetPack.hasCustomStart) {
-        const opaqueStart = createOffscreenCanvas(img.naturalWidth, img.naturalHeight);
+        const opaqueStart = createOffscreenCanvas(
+          getImageLikeWidth(img),
+          getImageLikeHeight(img)
+        );
         const octx = opaqueStart?.getContext('2d');
         if (opaqueStart && octx) {
           octx.drawImage(img, 0, 0);

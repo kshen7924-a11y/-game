@@ -7,6 +7,7 @@
  * without ever modifying climbing physics or gameplay logic.
  */
 
+import { getImageLikeHeight, getImageLikeWidth, loadPlatformImage } from '../platform/runtime';
 import { AssetRegistry } from './AssetRegistry';
 
 export type WorldPropSlot =
@@ -115,28 +116,7 @@ function resolveMergedWorldPropsDefinition(packId: string): WorldPropsPackDefini
 }
 
 function loadPropImage(url: string, onReady: (img: HTMLImageElement) => void): void {
-  if (typeof Image === 'undefined') return;
-  const img = new Image();
-  img.decoding = 'async';
-  let settled = false;
-  const finish = () => {
-    if (settled) return;
-    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
-      settled = true;
-      onReady(img);
-    }
-  };
-  img.onload = () => {
-    if (typeof img.decode === 'function') {
-      img.decode().then(finish).catch(finish);
-    } else {
-      finish();
-    }
-  };
-  img.src = url;
-  if (img.complete && img.naturalWidth > 0) {
-    finish();
-  }
+  loadPlatformImage(url, onReady);
 }
 
 export function registerWorldPropsPack(
@@ -222,7 +202,7 @@ export function drawWorldPropSprite(
   scale = 1
 ): boolean {
   const img = pack.imgs[slot];
-  if (!img || img.naturalWidth <= 0 || img.naturalHeight <= 0) {
+  if (!img || getImageLikeWidth(img) <= 0 || getImageLikeHeight(img) <= 0) {
     return false;
   }
   const spec = pack.definition.props[slot] ?? DEFAULT_WORLD_PROP_SPECS[slot];

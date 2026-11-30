@@ -12,6 +12,7 @@
 
 import { ARM_MAX_REACH, LEG_MAX_REACH } from '../game/ik';
 import type { ClimberState, Vec2 } from '../game/types';
+import { getImageLikeHeight, getImageLikeWidth } from '../platform/runtime';
 import type { DecodedArtPack } from './artPackAssets';
 
 // Strict anatomical reach ceilings during summit animation (well inside nominalMax so IK never stretches bones)
@@ -521,10 +522,9 @@ export function computeSummitOpticalTargets(
 ): SummitOpticalTargets {
   const { wideFocalX, wideFocalY, wideDissolveStartScale } = pack.urls.metrics;
   const wideImg = pack.wideEndingImg;
-  const imgAspect =
-    wideImg && wideImg.naturalWidth > 0 && wideImg.naturalHeight > 0
-      ? wideImg.naturalWidth / wideImg.naturalHeight
-      : 9 / 16;
+  const wideW = getImageLikeWidth(wideImg);
+  const wideH = getImageLikeHeight(wideImg);
+  const imgAspect = wideW > 0 && wideH > 0 ? wideW / wideH : 9 / 16;
 
   const restGeo = computeWideRestingGeometry(width, height, imgAspect, wideFocalX, wideFocalY);
 

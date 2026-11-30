@@ -1,3 +1,4 @@
+import { getPlatformAdapter, platformNowMs } from '../platform/runtime';
 import { ClimberGender, WeatherType } from './types';
 
 export type HapticPriority = 'low' | 'medium' | 'high' | 'critical';
@@ -21,11 +22,9 @@ export function stopHaptic() {
   lastHapticUntilMs = 0;
   lastHapticPriority = 'low';
   try {
-    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
-      navigator.vibrate(0);
-    }
+    getPlatformAdapter().stopVibrate();
   } catch {
-    // Ignore haptic errors on unsupported browsers
+    // Ignore haptic errors on unsupported platforms
   }
 }
 
@@ -34,10 +33,10 @@ export function triggerHaptic(
   priority: HapticPriority = 'medium'
 ) {
   try {
-    if (typeof navigator === 'undefined' || typeof navigator.vibrate !== 'function') return;
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const platform = getPlatformAdapter();
+    if (platform.isHidden()) return;
 
-    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const now = platformNowMs();
     // Prevent low-priority micro-ticks from overriding active critical/high-priority tactile bursts
     if (
       now < lastHapticUntilMs &&
@@ -46,12 +45,12 @@ export function triggerHaptic(
       return;
     }
 
-    navigator.vibrate(pattern);
+    platform.vibrate(pattern, priority);
     const durMs = Math.min(480, estimatePatternMs(pattern));
     lastHapticUntilMs = now + durMs;
     lastHapticPriority = priority;
   } catch {
-    // Ignore haptic errors on unsupported browsers
+    // Ignore haptic errors on unsupported platforms
   }
 }
 
@@ -238,29 +237,36 @@ class SoundEngine {
       return;
     }
 
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-    if (!AudioCtx) return;
+    const createdCtx = getPlatformAdapter().createWebAudioContext();
+    if (!createdCtx) return;
 
-    this.ctx = new AudioCtx();
+    this.ctx = createdCtx;
     this.initialized = true;
-
-    // Master bus with gentle peak compression so wind, breathing, heartbeat & gear never clip
-    const compressor = this.ctx.createDynamicsCompressor();
-    compressor.threshold.value = -14;
-    compressor.knee.value = 18;
-    compressor.ratio.value = 4;
-    compressor.attack.value = 0.008;
-    compressor.release.value = 0.16;
 
     const masterGain = this.ctx.createGain();
     masterGain.gain.value = this.muted ? 0 : 0.96;
 
-    masterGain.connect(compressor);
-    compressor.connect(this.ctx.destination);
+    // Master bus with gentle peak compression when supported (falls back cleanly on older WeChat runtimes)
+    if (typeof this.ctx.createDynamicsCompressor === 'function') {
+      try {
+        const compressor = this.ctx.createDynamicsCompressor();
+        compressor.threshold.value = -14;
+        compressor.knee.value = 18;
+        compressor.ratio.value = 4;
+        compressor.attack.value = 0.008;
+        compressor.release.value = 0.16;
+
+        masterGain.connect(compressor);
+        compressor.connect(this.ctx.destination);
+        this.compressor = compressor;
+      } catch {
+        masterGain.connect(this.ctx.destination);
+      }
+    } else {
+      masterGain.connect(this.ctx.destination);
+    }
+
     this.masterGain = masterGain;
-    this.compressor = compressor;
 
     this.noiseBuffer = this.createBrownNoiseBuffer(3);
     this.whiteNoiseBuffer = this.createWhiteNoiseBuffer(2);
@@ -352,59 +358,71 @@ class SoundEngine {
     const echoInput = this.ctx.createGain();
     echoInput.gain.value = 1.0;
 
-    const echoHighpass = this.ctx.createBiquadFilter();
-    echoHighpass.type = 'highpass';
-    echoHighpass.frequency.value = 110;
+    if (typeof this.ctx.createDelay === 'function') {
+      const echoHighpass = this.ctx.createBiquadFilter();
+      echoHighpass.type = 'highpass';
+      echoHighpass.frequency.value = 110;
 
-    const echoDelayA = this.ctx.createDelay(1.2);
-    echoDelayA.delayTime.value = 0.16;
-    const echoDampA = this.ctx.createBiquadFilter();
-    echoDampA.type = 'lowpass';
-    echoDampA.frequency.value = 1650;
-    const echoFeedbackA = this.ctx.createGain();
-    echoFeedbackA.gain.value = 0.24;
+      const echoDelayA = this.ctx.createDelay(1.2);
+      echoDelayA.delayTime.value = 0.16;
+      const echoDampA = this.ctx.createBiquadFilter();
+      echoDampA.type = 'lowpass';
+      echoDampA.frequency.value = 1650;
+      const echoFeedbackA = this.ctx.createGain();
+      echoFeedbackA.gain.value = 0.24;
 
-    const echoDelayB = this.ctx.createDelay(1.2);
-    echoDelayB.delayTime.value = 0.29;
-    const echoDampB = this.ctx.createBiquadFilter();
-    echoDampB.type = 'lowpass';
-    echoDampB.frequency.value = 1220;
-    const echoFeedbackB = this.ctx.createGain();
-    echoFeedbackB.gain.value = 0.2;
+      const echoDelayB = this.ctx.createDelay(1.2);
+      echoDelayB.delayTime.value = 0.29;
+      const echoDampB = this.ctx.createBiquadFilter();
+      echoDampB.type = 'lowpass';
+      echoDampB.frequency.value = 1220;
+      const echoFeedbackB = this.ctx.createGain();
+      echoFeedbackB.gain.value = 0.2;
 
-    const echoWetGain = this.ctx.createGain();
-    echoWetGain.gain.value = this.muted ? 0 : 0.18;
+      const echoWetGain = this.ctx.createGain();
+      echoWetGain.gain.value = this.muted ? 0 : 0.18;
 
-    echoInput.connect(echoHighpass);
-    echoHighpass.connect(echoDelayA);
-    echoHighpass.connect(echoDelayB);
+      echoInput.connect(echoHighpass);
+      echoHighpass.connect(echoDelayA);
+      echoHighpass.connect(echoDelayB);
 
-    echoDelayA.connect(echoDampA);
-    echoDampA.connect(echoFeedbackA);
-    echoFeedbackA.connect(echoDelayA);
-    echoDampA.connect(echoWetGain);
+      echoDelayA.connect(echoDampA);
+      echoDampA.connect(echoFeedbackA);
+      echoFeedbackA.connect(echoDelayA);
+      echoDampA.connect(echoWetGain);
 
-    // Cross-feed slightly from near wall into far cliff for realistic canyon flutter
-    const crossFeed = this.ctx.createGain();
-    crossFeed.gain.value = 0.22;
-    echoDampA.connect(crossFeed);
-    crossFeed.connect(echoDelayB);
+      // Cross-feed slightly from near wall into far cliff for realistic canyon flutter
+      const crossFeed = this.ctx.createGain();
+      crossFeed.gain.value = 0.22;
+      echoDampA.connect(crossFeed);
+      crossFeed.connect(echoDelayB);
 
-    echoDelayB.connect(echoDampB);
-    echoDampB.connect(echoFeedbackB);
-    echoFeedbackB.connect(echoDelayB);
-    echoDampB.connect(echoWetGain);
+      echoDelayB.connect(echoDampB);
+      echoDampB.connect(echoFeedbackB);
+      echoFeedbackB.connect(echoDelayB);
+      echoDampB.connect(echoWetGain);
 
-    echoWetGain.connect(out);
+      echoWetGain.connect(out);
 
-    this.echoInput = echoInput;
-    this.echoDelayA = echoDelayA;
-    this.echoDelayB = echoDelayB;
-    this.echoDampA = echoDampA;
-    this.echoDampB = echoDampB;
-    this.echoFeedbackA = echoFeedbackA;
-    this.echoFeedbackB = echoFeedbackB;
-    this.echoWetGain = echoWetGain;
+      this.echoInput = echoInput;
+      this.echoDelayA = echoDelayA;
+      this.echoDelayB = echoDelayB;
+      this.echoDampA = echoDampA;
+      this.echoDampB = echoDampB;
+      this.echoFeedbackA = echoFeedbackA;
+      this.echoFeedbackB = echoFeedbackB;
+      this.echoWetGain = echoWetGain;
+    } else {
+      echoInput.gain.value = 0;
+      this.echoInput = null;
+      this.echoDelayA = null;
+      this.echoDelayB = null;
+      this.echoDampA = null;
+      this.echoDampB = null;
+      this.echoFeedbackA = null;
+      this.echoFeedbackB = null;
+      this.echoWetGain = null;
+    }
 
     // Ambient ducking bus (wind, howl, shriek, weather, sub-rumble route here so adrenaline low-passes cleanly)
     const ambientBus = this.ctx.createGain();
