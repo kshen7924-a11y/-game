@@ -12,6 +12,11 @@ import {
 } from './ik';
 import { hasHoldHintsEnabled, MountainWorld } from './mountain';
 import {
+  computeControlHandlesLayout,
+  CONTROL_NODE_LABELS,
+  ControlHandlesLayout,
+} from './controlHandles';
+import {
   ActiveWeather,
   CameraState,
   ClimberGender,
@@ -183,6 +188,8 @@ export interface RenderParams {
   activeLimbDrag?: LimbDragState | null;
   activePelvisDrag?: PelvisDragState | null;
   highlightPelvis?: boolean;
+  pelvisControlLocked?: boolean;
+  controlHandles?: ControlHandlesLayout | null;
   isFreeSolo?: boolean;
   weatherIncident?: WeatherIncidentState | null;
   microWindow?: MicroWeatherWindow | null;
@@ -222,6 +229,8 @@ export function renderGameFrame(params: RenderParams) {
     activeLimbDrag = null,
     activePelvisDrag = null,
     highlightPelvis = false,
+    pelvisControlLocked = false,
+    controlHandles = null,
     isFreeSolo = false,
     weatherIncident = null,
     microWindow = null,
@@ -2920,6 +2929,36 @@ export function renderGameFrame(params: RenderParams) {
 
   // 4J. Climber (Aava) — fades cleanly out during pure-holds route reading
   if (sceneAlpha > 0.02) {
+    // Compute live 2.5D light source cast direction from sun position, climber screen parallax, altitude, and route grade
+    const baseShadowX = atmosphereGrade?.castShadowOffsetX ?? 11;
+    const baseShadowY = atmosphereGrade?.castShadowOffsetY ?? 13;
+    const baseLightAngle = Math.atan2(baseShadowY, baseShadowX);
+    const baseCastLength = Math.hypot(baseShadowX, baseShadowY);
+
+    const sunScreenX = width * (0.2 + altRatio * 0.04);
+    const sunScreenY = height * (0.22 - altRatio * 0.06);
+    const climberScreenX = width * 0.5 + (climber.torsoPos.x - camera.x) * camera.zoom;
+    const climberScreenY = height * 0.52 + (climber.torsoPos.y - camera.y) * camera.zoom;
+    const parallaxVecX = climberScreenX - sunScreenX;
+    const parallaxVecY = Math.max(height * 0.16, climberScreenY - sunScreenY);
+    const parallaxAngle = Math.max(0.32, Math.min(2.35, Math.atan2(parallaxVecY, parallaxVecX)));
+
+    // Blend route sun azimuth with live sun-to-climber parallax; shift slightly lower as altitude approaches ridge dusk
+    const shadowAngle = Math.max(
+      0.28,
+      Math.min(2.35, baseLightAngle * 0.54 + parallaxAngle * 0.46 - altRatio * 0.14)
+    );
+    const altitudeLengthMult = 1 + altRatio * 0.22;
+    const lightSharpness = Math.max(
+      0.24,
+      Math.min(1, 1 - weather.fogOpacity * 0.72 + blendedWeather.sunbreakBlend * 0.28)
+    );
+    const dynamicLightSource = {
+      shadowAngle,
+      baseCastLength: baseCastLength * altitudeLengthMult,
+      lightSharpness,
+    };
+
     ctx.save();
     ctx.globalAlpha = sceneAlpha;
     drawClimber(
@@ -2940,7 +2979,10 @@ export function renderGameFrame(params: RenderParams) {
       isReadingRoute,
       highlightPelvis,
       atmosphereGrade,
-      gender
+      gender,
+      pelvisControlLocked,
+      controlHandles,
+      dynamicLightSource
     );
     ctx.restore();
   }
@@ -3297,6 +3339,34 @@ export function renderGameFrame(params: RenderParams) {
     vigGrad.addColorStop(0, `rgba(${vr}, ${vg}, ${vb}, 0)`);
     vigGrad.addColorStop(1, `rgba(${vr}, ${vg}, ${vb}, ${blendedWeather.vignetteAlpha.toFixed(3)})`);
     ctx.fillStyle = vigGrad;
+    ctx.fillRect(0, 0, width, height);
+    ctx.restore();
+  }
+
+  // 6B. Subtle Peripheral Edge-Blur / Motion Haze during Large Pelvis Weight-Shift Drags
+  const pelvisBlurAmt = phase === 'PLAYING' ? climberTween.pelvisDragBlur : 0;
+  if (sceneAlpha > 0.05 && pelvisBlurAmt > 0.04) {
+    const focusX = width * 0.5 + (climber.torsoPos.x - camera.x) * camera.zoom;
+    const focusY = height * 0.52 + (climber.torsoPos.y - camera.y) * camera.zoom;
+    const innerR = Math.min(width, height) * (0.34 - pelvisBlurAmt * 0.06);
+    const outerR = Math.max(width, height) * 0.72;
+    const blurShiftX = climberTween.pelvisDragDirX * 18 * pelvisBlurAmt;
+    const blurShiftY = climberTween.pelvisDragDirY * 14 * pelvisBlurAmt;
+
+    ctx.save();
+    ctx.globalAlpha = sceneAlpha * pelvisBlurAmt * 0.22;
+    const edgeGrad = ctx.createRadialGradient(
+      focusX + blurShiftX,
+      focusY + blurShiftY,
+      Math.max(40, innerR),
+      width * 0.5,
+      height * 0.5,
+      outerR
+    );
+    edgeGrad.addColorStop(0, 'rgba(15, 23, 42, 0)');
+    edgeGrad.addColorStop(0.62, 'rgba(15, 23, 42, 0.26)');
+    edgeGrad.addColorStop(1, 'rgba(10, 16, 28, 0.85)');
+    ctx.fillStyle = edgeGrad;
     ctx.fillRect(0, 0, width, height);
     ctx.restore();
   }
@@ -3704,9 +3774,18 @@ interface ClimberVisualTween {
   pelvisY: number;
   twist: number;
   wallHug: number;
+  wallDist: number;
   dropKneeL: number;
   dropKneeR: number;
   leanAngle: number;
+  pelvisDragOffsetX: number;
+  pelvisDragOffsetY: number;
+  pelvisDragScaleX: number;
+  pelvisDragScaleY: number;
+  pelvisDragTilt: number;
+  pelvisDragBlur: number;
+  pelvisDragDirX: number;
+  pelvisDragDirY: number;
 }
 
 const climberTween: ClimberVisualTween = {
@@ -3717,9 +3796,18 @@ const climberTween: ClimberVisualTween = {
   pelvisY: 0,
   twist: 0,
   wallHug: 0.5,
+  wallDist: 0.8,
   dropKneeL: 0,
   dropKneeR: 0,
   leanAngle: 0,
+  pelvisDragOffsetX: 0,
+  pelvisDragOffsetY: 0,
+  pelvisDragScaleX: 1,
+  pelvisDragScaleY: 1,
+  pelvisDragTilt: 0,
+  pelvisDragBlur: 0,
+  pelvisDragDirX: 0,
+  pelvisDragDirY: 0,
 };
 
 function lerpScalar(a: number, b: number, t: number): number {
@@ -3919,7 +4007,10 @@ function drawClimber(
   isReadingRoute = false,
   highlightPelvis = false,
   atmosphereGrade?: VisualAtmosphereGrade,
-  gender: ClimberGender = 'male'
+  gender: ClimberGender = 'male',
+  pelvisControlLocked = false,
+  controlHandles: ControlHandlesLayout | null = null,
+  lightSource?: { shadowAngle: number; baseCastLength: number; lightSharpness: number }
 ) {
   const { leftHand, rightHand, leftFoot, rightFoot } = climber.limbs;
 
@@ -4003,6 +4094,54 @@ function drawClimber(
   const targetWaistShiftY =
     phase === 'SUMMIT' ? 0 : rawPelvisY * 0.24 + dynoCoilProgress * 5.2;
 
+  // Compute climber's normalized 2.5D distance from the rock face (0.35 = hugged tight, 1.0 = normal, 2.0+ = dyno/fall)
+  const anchoredLimbCount =
+    (leftHand.holdId ? 1 : 0) +
+    (rightHand.holdId ? 1 : 0) +
+    (leftFoot.holdId ? 1 : 0) +
+    (rightFoot.holdId ? 1 : 0);
+  let targetWallDist: number;
+  if (phase === 'SUMMIT') {
+    targetWallDist = 0.5;
+  } else if (climber.isFalling) {
+    const fallSpeed = Math.hypot(climber.torsoVel.x, climber.torsoVel.y);
+    const swingOffWall = climber.ropeCatch ? 0.28 : 0.42;
+    targetWallDist = Math.min(2.35, 1.58 + swingOffWall + (fallSpeed / 420) * 0.45);
+  } else if (climber.dynoFlight) {
+    const flight = climber.dynoFlight;
+    const arcOffWall = Math.sin(flight.t * Math.PI) * (flight.isSpringLaunch ? 1.18 : 0.9);
+    targetWallDist = Math.min(2.25, 0.92 + arcOffWall);
+  } else if (climber.isResting) {
+    targetWallDist = 0.48;
+  } else {
+    const hugClearance = 1.08 - targetWallHug * 0.64;
+    const anchorClearance =
+      anchoredLimbCount >= 4
+        ? 0
+        : anchoredLimbCount === 3
+          ? 0.12
+          : anchoredLimbCount === 2
+            ? 0.34
+            : 0.62;
+    const sagClearance = Math.max(0, rawPelvisY / 24) * 0.16;
+    const coilTuck = dynoCoilProgress * 0.16;
+    targetWallDist = Math.max(0.32, Math.min(1.85, hugClearance + anchorClearance + sagClearance - coilTuck));
+  }
+
+  // Target visual offset, scale, directional tilt & edge blur from active pelvis drag (eases smoothly back on release)
+  const isActivePelvisDrag = phase === 'PLAYING' && activePelvisDrag !== null && !climber.isFalling;
+  const targetDragOffX = isActivePelvisDrag ? (activePelvisDrag.visualOffset?.x ?? 0) : 0;
+  const targetDragOffY = isActivePelvisDrag ? (activePelvisDrag.visualOffset?.y ?? 0) : 0;
+  const targetDragScaleX = isActivePelvisDrag ? (activePelvisDrag.visualScaleX ?? 1) : 1;
+  const targetDragScaleY = isActivePelvisDrag ? (activePelvisDrag.visualScaleY ?? 1) : 1;
+  const targetDragTilt = isActivePelvisDrag ? (activePelvisDrag.visualTilt ?? 0) : 0;
+  const targetDragBlur = isActivePelvisDrag ? (activePelvisDrag.edgeBlur ?? 0) : 0;
+  const rawDragDx = isActivePelvisDrag ? (activePelvisDrag.dragDelta?.x ?? 0) : 0;
+  const rawDragDy = isActivePelvisDrag ? (activePelvisDrag.dragDelta?.y ?? 0) : 0;
+  const rawDragLen = Math.hypot(rawDragDx, rawDragDy);
+  const targetDragDirX = rawDragLen > 2 ? rawDragDx / rawDragLen : 0;
+  const targetDragDirY = rawDragLen > 2 ? rawDragDy / rawDragLen : 0;
+
   // Smooth frame-rate-independent visual interpolation (reset if climber jumped/respawned)
   const rawDt = climberTween.lastTimeSec > 0 ? timeSec - climberTween.lastTimeSec : 0.016;
   const dt = Math.max(0.001, Math.min(0.05, rawDt));
@@ -4015,20 +4154,40 @@ function drawClimber(
     climberTween.pelvisY = targetWaistShiftY;
     climberTween.twist = targetTwist;
     climberTween.wallHug = targetWallHug;
+    climberTween.wallDist = targetWallDist;
     climberTween.dropKneeL = targetDropL;
     climberTween.dropKneeR = targetDropR;
     climberTween.leanAngle = climber.leanAngle;
+    climberTween.pelvisDragOffsetX = targetDragOffX;
+    climberTween.pelvisDragOffsetY = targetDragOffY;
+    climberTween.pelvisDragScaleX = targetDragScaleX;
+    climberTween.pelvisDragScaleY = targetDragScaleY;
+    climberTween.pelvisDragTilt = targetDragTilt;
+    climberTween.pelvisDragBlur = targetDragBlur;
+    climberTween.pelvisDragDirX = targetDragDirX;
+    climberTween.pelvisDragDirY = targetDragDirY;
   } else {
     const speedMult = phase === 'SUMMIT' ? 16 : 10.5;
     const poseLerp = Math.min(1, dt * speedMult);
     const kneeLerp = Math.min(1, dt * (phase === 'SUMMIT' ? 16 : 8.5));
+    const wallDistLerp = Math.min(1, dt * (climber.dynoFlight || climber.isFalling ? 14 : 9.5));
+    const dragFxLerp = Math.min(1, dt * (isActivePelvisDrag ? 16 : 11));
     climberTween.pelvisX = lerpScalar(climberTween.pelvisX, targetWaistShiftX, poseLerp);
     climberTween.pelvisY = lerpScalar(climberTween.pelvisY, targetWaistShiftY, poseLerp);
     climberTween.twist = lerpScalar(climberTween.twist, targetTwist, poseLerp);
     climberTween.wallHug = lerpScalar(climberTween.wallHug, targetWallHug, poseLerp);
+    climberTween.wallDist = lerpScalar(climberTween.wallDist, targetWallDist, wallDistLerp);
     climberTween.dropKneeL = lerpScalar(climberTween.dropKneeL, targetDropL, kneeLerp);
     climberTween.dropKneeR = lerpScalar(climberTween.dropKneeR, targetDropR, kneeLerp);
     climberTween.leanAngle = lerpScalar(climberTween.leanAngle, climber.leanAngle, poseLerp);
+    climberTween.pelvisDragOffsetX = lerpScalar(climberTween.pelvisDragOffsetX, targetDragOffX, dragFxLerp);
+    climberTween.pelvisDragOffsetY = lerpScalar(climberTween.pelvisDragOffsetY, targetDragOffY, dragFxLerp);
+    climberTween.pelvisDragScaleX = lerpScalar(climberTween.pelvisDragScaleX, targetDragScaleX, dragFxLerp);
+    climberTween.pelvisDragScaleY = lerpScalar(climberTween.pelvisDragScaleY, targetDragScaleY, dragFxLerp);
+    climberTween.pelvisDragTilt = lerpScalar(climberTween.pelvisDragTilt, targetDragTilt, dragFxLerp);
+    climberTween.pelvisDragBlur = lerpScalar(climberTween.pelvisDragBlur, targetDragBlur, dragFxLerp);
+    climberTween.pelvisDragDirX = lerpScalar(climberTween.pelvisDragDirX, targetDragDirX, dragFxLerp);
+    climberTween.pelvisDragDirY = lerpScalar(climberTween.pelvisDragDirY, targetDragDirY, dragFxLerp);
   }
   climberTween.lastTimeSec = timeSec;
   climberTween.lastTorsoX = climber.torsoPos.x;
@@ -4037,19 +4196,28 @@ function drawClimber(
   const visTwist = climberTween.twist;
   const visWaistX = climberTween.pelvisX;
   const visWaistY = climberTween.pelvisY;
-  const visHug = climberTween.wallHug;
+  const visWallDist = climberTween.wallDist;
   const visDropL = climberTween.dropKneeL;
   const visDropR = climberTween.dropKneeR;
-  const visLean = climberTween.leanAngle;
+  const visDragOffX = climberTween.pelvisDragOffsetX;
+  const visDragOffY = climberTween.pelvisDragOffsetY;
+  const visDragScaleX = climberTween.pelvisDragScaleX;
+  const visDragScaleY = climberTween.pelvisDragScaleY;
+  const visDragBlur = climberTween.pelvisDragBlur;
+  const visLean = Math.max(-0.62, Math.min(0.62, climberTween.leanAngle + climberTween.pelvisDragTilt));
 
   // Anchor shoulder & hip sockets STRICTLY inside the rendered torso's exact local-to-world frame
-  // so limbs NEVER visually detach from the jacket or pelvis harness during extreme reaches/twists.
+  // so limbs NEVER visually detach from the jacket or pelvis harness during extreme reaches/twists/pelvis drags.
   const cosLean = Math.cos(visLean);
   const sinLean = Math.sin(visLean);
-  const torsoToWorld = (lx: number, ly: number): Vec2 => ({
-    x: climber.torsoPos.x + lx * cosLean - ly * sinLean,
-    y: climber.torsoPos.y + breathY + lx * sinLean + ly * cosLean,
-  });
+  const torsoToWorld = (lx: number, ly: number): Vec2 => {
+    const sx = lx * visDragScaleX;
+    const sy = ly * visDragScaleY;
+    return {
+      x: climber.torsoPos.x + visDragOffX + sx * cosLean - sy * sinLean,
+      y: climber.torsoPos.y + breathY + visDragOffY + sx * sinLean + sy * cosLean,
+    };
+  };
   const shoulderTwistScale = 1 - Math.abs(visTwist) * 0.14;
   const hipTwistScale = 1 - Math.abs(visTwist) * 0.22;
   const localHipX = visWaistX * 0.85;
@@ -4140,13 +4308,19 @@ function drawClimber(
     rfIK.joint.y += rfTremor.y * 0.55;
   }
 
-  // Single unified wall-projected cel cast shadow is now drawn inside renderClimberCharacter
-  const hugShift = visHug * 5.2;
-  const computedShadowOffX =
-    (atmosphereGrade?.castShadowOffsetX ?? (climber.isFalling ? 22 : 12.5 - hugShift)) +
-    visTwist * 2.8;
-  const computedShadowOffY =
-    atmosphereGrade?.castShadowOffsetY ?? (climber.isFalling ? 24 : 15 - hugShift * 0.78);
+  // Compute dynamic 2.5D wall-projected drop-shadow vector from live light source angle & climber wall distance
+  const fallbackShadowX = atmosphereGrade?.castShadowOffsetX ?? 11;
+  const fallbackShadowY = atmosphereGrade?.castShadowOffsetY ?? 13;
+  const resolvedShadowAngle =
+    lightSource?.shadowAngle ?? Math.atan2(fallbackShadowY, fallbackShadowX);
+  const resolvedCastScale =
+    lightSource?.baseCastLength ?? Math.hypot(fallbackShadowX, fallbackShadowY);
+  const resolvedLightSharpness =
+    lightSource?.lightSharpness ?? (weatherType === 'mist' || weatherType === 'rain' ? 0.45 : 0.85);
+  const shadowDirX = Math.cos(resolvedShadowAngle);
+  const shadowDirY = Math.sin(resolvedShadowAngle);
+  const computedShadowOffX = shadowDirX * resolvedCastScale * visWallDist;
+  const computedShadowOffY = shadowDirY * resolvedCastScale * visWallDist;
 
   if (activeStrainFx) {
     drawLimbStrainGlow(ctx, joints.leftHip, lfIK.joint, lfIK.end, 10.5, leftFoot.strain, timeSec, 'leftFoot');
@@ -4217,6 +4391,22 @@ function drawClimber(
     castShadowColor: atmosphereGrade?.castShadowColor,
     castShadowOffsetX: computedShadowOffX,
     castShadowOffsetY: computedShadowOffY,
+    dynamicShadow: {
+      dirX: shadowDirX,
+      dirY: shadowDirY,
+      castScale: resolvedCastScale,
+      wallDistance: visWallDist,
+      sharpness: resolvedLightSharpness,
+    },
+    pelvisVisualFx: {
+      offsetX: visDragOffX,
+      offsetY: visDragOffY,
+      scaleX: visDragScaleX,
+      scaleY: visDragScaleY,
+      edgeBlur: visDragBlur,
+      dirX: climberTween.pelvisDragDirX,
+      dirY: climberTween.pelvisDragDirY,
+    },
     gender,
     drawArmStrainGlow: activeStrainFx
       ? () => {
@@ -4244,6 +4434,11 @@ function drawClimber(
       : undefined,
   });
 
+  const activeHandles =
+    phase === 'PLAYING' && !climber.isFalling && !isReadingRoute
+      ? controlHandles ?? computeControlHandlesLayout(climber)
+      : null;
+
   if (activeStrainFx) {
     const limbList: { id: LimbId; pos: Vec2 }[] = [
       { id: 'leftHand', pos: lhIK.end },
@@ -4254,9 +4449,33 @@ function drawClimber(
 
     for (const item of limbList) {
       const limb = climber.limbs[item.id];
+      const handleNode = activeHandles?.limbs[item.id] ?? null;
+      const isOffset = Boolean(handleNode?.isOffset && !limb.isDragging);
+      const isOverlapped = Boolean(handleNode?.overlapped && !limb.isDragging);
+      const ringPos = isOffset && handleNode ? handleNode.handle : item.pos;
       const isLocked = lockedLimb === item.id;
       const isSuggested = hover?.suggestedLimb === item.id && hover.hold !== null;
       const hasStrainWarning = limb.strain > 0.25;
+
+      // Subtle dashed tether connecting fanned-out handle ring back to exact physical hold contact
+      if (isOffset) {
+        ctx.save();
+        ctx.strokeStyle = isLocked
+          ? 'rgba(245, 158, 11, 0.85)'
+          : 'rgba(248, 250, 252, 0.55)';
+        ctx.lineWidth = isLocked ? 1.5 : 1.1;
+        ctx.setLineDash([2.5, 2.5]);
+        ctx.beginPath();
+        ctx.moveTo(item.pos.x, item.pos.y);
+        ctx.lineTo(ringPos.x, ringPos.y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = isLocked ? '#F59E0B' : 'rgba(248, 250, 252, 0.82)';
+        ctx.beginPath();
+        ctx.arc(item.pos.x, item.pos.y, 2.4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
 
       if (hasStrainWarning) {
         const strainNorm = Math.max(0, Math.min(1, (limb.strain - 0.25) / 0.75));
@@ -4268,98 +4487,175 @@ function drawClimber(
         ctx.strokeStyle = getLimbStrainColor(limb.strain, 0.48 + strainNorm * 0.48);
         ctx.lineWidth = 1.8 + strainNorm * 1.2;
         ctx.beginPath();
-        ctx.arc(item.pos.x, item.pos.y, 9.5 + strainNorm * 3.5 + ringPulse, 0, Math.PI * 2);
+        ctx.arc(ringPos.x, ringPos.y, 9.5 + strainNorm * 3.5 + ringPulse, 0, Math.PI * 2);
         ctx.stroke();
         ctx.restore();
       }
 
       if (isLocked || isSuggested) {
         ctx.save();
+        if (isOffset) {
+          ctx.fillStyle = 'rgba(20, 24, 32, 0.62)';
+          ctx.beginPath();
+          ctx.arc(ringPos.x, ringPos.y, isLocked ? 12 : 10, 0, Math.PI * 2);
+          ctx.fill();
+        }
         ctx.strokeStyle = isLocked ? '#F59E0B' : 'rgba(245, 158, 11, 0.85)';
         ctx.lineWidth = isLocked ? 2.6 : 1.8;
         ctx.beginPath();
-        ctx.arc(item.pos.x, item.pos.y, isLocked ? 12 : 10, 0, Math.PI * 2);
+        ctx.arc(ringPos.x, ringPos.y, isLocked ? 12 : 10, 0, Math.PI * 2);
         ctx.stroke();
         ctx.restore();
       } else if (!hasStrainWarning && phase === 'PLAYING' && !climber.isFalling) {
         const isFree = limb.holdId === null;
         const freePulse = isFree ? Math.sin(timeSec * 4.4 + LIMB_PHASE_OFFSET[item.id]) * 1.1 : 0;
         ctx.save();
-        ctx.strokeStyle = isFree ? 'rgba(56, 189, 248, 0.78)' : 'rgba(248, 250, 252, 0.34)';
-        ctx.lineWidth = isFree ? 1.65 : 1.25;
+        if (isOffset) {
+          ctx.fillStyle = 'rgba(20, 24, 32, 0.56)';
+          ctx.beginPath();
+          ctx.arc(ringPos.x, ringPos.y, 10, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.strokeStyle = isFree
+          ? 'rgba(56, 189, 248, 0.82)'
+          : isOffset
+            ? 'rgba(248, 250, 252, 0.72)'
+            : 'rgba(248, 250, 252, 0.34)';
+        ctx.lineWidth = isFree ? 1.65 : isOffset ? 1.55 : 1.25;
         ctx.beginPath();
-        ctx.arc(item.pos.x, item.pos.y, (isFree ? 9.2 : 8.5) + freePulse, 0, Math.PI * 2);
+        ctx.arc(ringPos.x, ringPos.y, (isFree ? 9.2 : isOffset ? 10 : 8.5) + freePulse, 0, Math.PI * 2);
         ctx.stroke();
+        ctx.restore();
+      }
+
+      // Ultra-minimal limb badge ONLY when limbs are fanned out/overlapped so players instantly tell them apart
+      if (isOffset || (isOverlapped && isLocked)) {
+        const shortTag = CONTROL_NODE_LABELS[item.id];
+        ctx.save();
+        ctx.font = '700 8px "Plus Jakarta Sans", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = isLocked ? '#FEF3C7' : '#F8FAFC';
+        ctx.shadowColor = 'rgba(15, 23, 42, 0.9)';
+        ctx.shadowBlur = 3;
+        ctx.fillText(shortTag, ringPos.x, ringPos.y);
         ctx.restore();
       }
     }
   }
 
-  // Interactive Pelvis / Lower-Back Center-of-Mass Drag Control Reticle (tracks tweened lumbar CoM)
-  if (phase === 'PLAYING' && !climber.isFalling && !isReadingRoute) {
+  // Interactive Pelvis / Lower-Back Center-of-Mass Drag Control Reticle
+  // Strictly aligned 1:1 with controlHandles.pelvis.handle (evades outward to open side when limbs crowd waist)
+  if (phase === 'PLAYING' && !climber.isFalling && !isReadingRoute && activeHandles) {
     const pxOff = climber.pelvisOffset?.x ?? 0;
     const pyOff = climber.pelvisOffset?.y ?? 0;
     const hasOffset = Math.hypot(pxOff, pyOff) > 2 || Math.hypot(visWaistX, visWaistY) > 2;
     const isDraggingPelvis = activePelvisDrag !== null;
+    const pelvisNode = activeHandles.pelvis;
+    const pelvisDrawPos = pelvisNode.handle;
+    const isPelvisActive = isDraggingPelvis || pelvisControlLocked;
     const anchoredCount = (['leftHand', 'rightHand', 'leftFoot', 'rightFoot'] as LimbId[]).filter(
       (id) => climber.limbs[id].holdId !== null
     ).length;
     const lowSupport = anchoredCount <= 2;
 
     ctx.save();
+    // Neutral CoM reference tether when shifted
     if (hasOffset || isDraggingPelvis) {
       const neutralX = climber.torsoPos.x - pxOff;
       const neutralY = climber.torsoPos.y + 10 - pyOff;
-      ctx.strokeStyle = isDraggingPelvis ? 'rgba(56, 189, 248, 0.8)' : 'rgba(56, 189, 248, 0.42)';
+      ctx.strokeStyle = isPelvisActive ? 'rgba(56, 189, 248, 0.8)' : 'rgba(56, 189, 248, 0.42)';
       ctx.lineWidth = 1.6;
       ctx.setLineDash([3, 3]);
       ctx.beginPath();
       ctx.moveTo(neutralX, neutralY);
-      ctx.lineTo(pelvisCenterWorld.x, pelvisCenterWorld.y);
+      ctx.lineTo(pelvisNode.anchor.x, pelvisNode.anchor.y);
       ctx.stroke();
       ctx.setLineDash([]);
     }
 
-    const pelvisPulse = highlightPelvis ? Math.sin(timeSec * 5.2) * 2.2 : 0;
-    ctx.strokeStyle = isDraggingPelvis
+    // Evasion tether connecting actual lumbar waist anchor out to the evaded open-side handle
+    if (pelvisNode.isEvaded) {
+      ctx.strokeStyle = isPelvisActive
+        ? 'rgba(56, 189, 248, 0.9)'
+        : 'rgba(148, 163, 184, 0.68)';
+      ctx.lineWidth = isPelvisActive ? 1.7 : 1.25;
+      ctx.setLineDash([3, 2.5]);
+      ctx.beginPath();
+      ctx.moveTo(pelvisCenterWorld.x, pelvisCenterWorld.y);
+      ctx.lineTo(pelvisDrawPos.x, pelvisDrawPos.y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      ctx.fillStyle = isPelvisActive ? '#38BDF8' : 'rgba(226, 232, 240, 0.72)';
+      ctx.beginPath();
+      ctx.arc(pelvisCenterWorld.x, pelvisCenterWorld.y, 2.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const pelvisPulse =
+      highlightPelvis || pelvisControlLocked ? Math.sin(timeSec * 5.2) * 2.2 : 0;
+    const ringRadius =
+      (isDraggingPelvis ? 16 : pelvisControlLocked || highlightPelvis ? 15 : pelvisNode.isEvaded ? 13 : 12.5) +
+      pelvisPulse;
+
+    if (pelvisNode.isEvaded || isPelvisActive) {
+      ctx.fillStyle = isPelvisActive ? 'rgba(14, 30, 44, 0.72)' : 'rgba(20, 24, 32, 0.56)';
+      ctx.beginPath();
+      ctx.arc(pelvisDrawPos.x, pelvisDrawPos.y, ringRadius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.strokeStyle = isPelvisActive
       ? '#38BDF8'
       : highlightPelvis
         ? '#FBBF24'
-        : lowSupport
-          ? 'rgba(245, 158, 11, 0.75)'
-          : 'rgba(148, 163, 184, 0.5)';
-    ctx.lineWidth = isDraggingPelvis ? 2.4 : highlightPelvis ? 2.3 : lowSupport ? 1.7 : 1.3;
-    ctx.setLineDash(isDraggingPelvis || highlightPelvis ? [] : [3, 3]);
+        : pelvisNode.isEvaded
+          ? 'rgba(125, 211, 252, 0.82)'
+          : lowSupport
+            ? 'rgba(245, 158, 11, 0.75)'
+            : 'rgba(148, 163, 184, 0.5)';
+    ctx.lineWidth = isPelvisActive ? 2.4 : highlightPelvis ? 2.3 : pelvisNode.isEvaded ? 1.8 : lowSupport ? 1.7 : 1.3;
+    ctx.setLineDash(isPelvisActive || highlightPelvis || pelvisNode.isEvaded ? [] : [3, 3]);
     ctx.beginPath();
-    ctx.arc(
-      pelvisCenterWorld.x,
-      pelvisCenterWorld.y,
-      (isDraggingPelvis ? 16 : highlightPelvis ? 15.5 : 12.5) + pelvisPulse,
-      0,
-      Math.PI * 2
-    );
+    ctx.arc(pelvisDrawPos.x, pelvisDrawPos.y, ringRadius, 0, Math.PI * 2);
     ctx.stroke();
     ctx.setLineDash([]);
 
-    if (isDraggingPelvis || highlightPelvis) {
-      ctx.fillStyle = 'rgba(20, 24, 32, 0.88)';
-      ctx.strokeStyle = isDraggingPelvis ? '#38BDF8' : '#FBBF24';
-      ctx.lineWidth = 1.2;
-      const pillW = highlightPelvis && !isDraggingPelvis ? 74 : 48;
+    // Distinct CoM crosshair inside evaded or active pelvis handle so it never looks like a limb ring
+    if (pelvisNode.isEvaded || isPelvisActive) {
+      const ch = 4.2;
+      ctx.strokeStyle = isPelvisActive ? '#E0F2FE' : 'rgba(186, 230, 253, 0.85)';
+      ctx.lineWidth = 1.3;
       ctx.beginPath();
-      ctx.roundRect(pelvisCenterWorld.x - pillW * 0.5, pelvisCenterWorld.y + 19, pillW, 15, 4);
+      ctx.moveTo(pelvisDrawPos.x - ch, pelvisDrawPos.y);
+      ctx.lineTo(pelvisDrawPos.x + ch, pelvisDrawPos.y);
+      ctx.moveTo(pelvisDrawPos.x, pelvisDrawPos.y - ch);
+      ctx.lineTo(pelvisDrawPos.x, pelvisDrawPos.y + ch);
+      ctx.stroke();
+    }
+
+    if (isDraggingPelvis || highlightPelvis || pelvisControlLocked) {
+      ctx.fillStyle = 'rgba(20, 24, 32, 0.88)';
+      ctx.strokeStyle = isPelvisActive ? '#38BDF8' : '#FBBF24';
+      ctx.lineWidth = 1.2;
+      const labelText = isDraggingPelvis
+        ? '重心微调'
+        : pelvisControlLocked
+          ? '拖移调重心'
+          : '拖移腰部调重心';
+      const pillW = isDraggingPelvis ? 48 : pelvisControlLocked ? 58 : 74;
+      ctx.beginPath();
+      ctx.roundRect(pelvisDrawPos.x - pillW * 0.5, pelvisDrawPos.y + 19, pillW, 15, 4);
       ctx.fill();
       ctx.stroke();
-      ctx.fillStyle = isDraggingPelvis ? '#E0F2FE' : '#FEF3C7';
+      ctx.fillStyle = isPelvisActive ? '#E0F2FE' : '#FEF3C7';
       ctx.font = '600 9px "Plus Jakarta Sans", sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText(
-        isDraggingPelvis ? '重心微调' : '拖移腰部调重心',
-        pelvisCenterWorld.x,
-        pelvisCenterWorld.y + 26.5
-      );
+      ctx.fillText(labelText, pelvisDrawPos.x, pelvisDrawPos.y + 26.5);
     }
     ctx.restore();
   }
 }
+

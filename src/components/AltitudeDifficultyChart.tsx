@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AltitudeDifficultyBin } from '../game/types';
 
 interface AltitudeDifficultyChartProps {
@@ -47,6 +47,10 @@ export function AltitudeDifficultyChart({
   onInspectBin,
 }: AltitudeDifficultyChartProps) {
   const [inspectedIndex, setInspectedIndex] = useState<number | null>(null);
+
+  useEffect(() => {
+    setInspectedIndex(null);
+  }, [profile]);
 
   if (profile.length === 0) return null;
 

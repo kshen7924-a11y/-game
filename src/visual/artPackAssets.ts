@@ -1,5 +1,5 @@
 import { RouteConfig, RouteId } from '../game/types';
-import { AssetRegistry } from './AssetRegistry';
+import { AssetRegistry, ORDERED_HOLD_KEYS } from './AssetRegistry';
 import {
   buildRouteThemedHoldCanvas,
   buildRouteThemedWallTile,
@@ -130,6 +130,12 @@ export interface DecodedArtPack {
   startPlateFeathered: HTMLCanvasElement | null;
   /** Cached offscreen near-summit plate with bottom rock edge feathered into climbing wall */
   summitNearFeathered: HTMLCanvasElement | null;
+  /** True when the route explicitly supplies custom full-color art via AssetRegistry.routeOverrides */
+  hasCustomStart: boolean;
+  hasCustomWall: boolean;
+  hasCustomSummitNear: boolean;
+  /** Per-hold override mask aligned with holdImgs[0..9] (skips procedural tinting on custom hold art) */
+  customHoldMask: boolean[];
   readyCount: number;
   totalCount: number;
   wideReady: boolean;
@@ -466,6 +472,11 @@ export function getDecodedArtPack(packId: ArtPackId, routeId?: RouteId): Decoded
   let pack = packCache.get(cacheKey);
   if (!pack) {
     const urls = resolveArtPackUrls(packId, activeRouteId);
+    const routeOv = activeRouteId ? AssetRegistry.getRouteOverride(activeRouteId) : undefined;
+    const hasCustomStart = Boolean(routeOv?.walls?.startLedge);
+    const hasCustomWall = Boolean(routeOv?.walls?.climbingWall);
+    const hasCustomSummitNear = Boolean(routeOv?.walls?.summitNear);
+    const customHoldMask = ORDERED_HOLD_KEYS.map((key) => Boolean(routeOv?.holds?.[key]));
     const overlayCount = Object.values(urls.holdOverlays ?? {}).filter(Boolean).length;
     const specialCount = Object.values(urls.specialHolds ?? {}).filter(Boolean).length;
     const detailCount = urls.wallDetailOverlay ? 1 : 0;
@@ -486,6 +497,10 @@ export function getDecodedArtPack(packId: ArtPackId, routeId?: RouteId): Decoded
       seamlessWallTile: null,
       startPlateFeathered: null,
       summitNearFeathered: null,
+      hasCustomStart,
+      hasCustomWall,
+      hasCustomSummitNear,
+      customHoldMask,
       readyCount: 0,
       totalCount: 14 + overlayCount + specialCount + detailCount,
       wideReady: false,
@@ -502,7 +517,7 @@ export function getDecodedArtPack(packId: ArtPackId, routeId?: RouteId): Decoded
       targetPack.wallImg = img;
       const baseTile = buildSeamlessWallTile(img);
       targetPack.seamlessWallTile =
-        baseTile && targetPack.routeTheme
+        baseTile && targetPack.routeTheme && !targetPack.hasCustomWall
           ? buildRouteThemedWallTile(baseTile, targetPack.routeTheme)
           : baseTile;
       targetPack.readyCount += 1;
@@ -517,9 +532,10 @@ export function getDecodedArtPack(packId: ArtPackId, routeId?: RouteId): Decoded
 
     loadAndDecodeImage(urls.start, (img) => {
       targetPack.startImg = img;
-      // Theme opaque start plate first, THEN feather top 18% & bottom 5% so edges blend invisibly into the climbing wall
+      // Theme opaque start plate first (unless route supplies bespoke full-color start art),
+      // THEN feather top 18% & bottom 5% so edges blend invisibly into the climbing wall.
       let startSource: HTMLImageElement | HTMLCanvasElement = img;
-      if (targetPack.routeTheme) {
+      if (targetPack.routeTheme && !targetPack.hasCustomStart) {
         const opaqueStart = createOffscreenCanvas(img.naturalWidth, img.naturalHeight);
         const octx = opaqueStart?.getContext('2d');
         if (opaqueStart && octx) {
@@ -547,9 +563,10 @@ export function getDecodedArtPack(packId: ArtPackId, routeId?: RouteId): Decoded
     urls.holds.forEach((holdUrl, idx) => {
       loadAndDecodeImage(holdUrl, (img) => {
         targetPack.holdImgs[idx] = img;
-        targetPack.routeHoldCanvases[idx] = targetPack.routeTheme
-          ? buildRouteThemedHoldCanvas(img, targetPack.routeTheme)
-          : null;
+        targetPack.routeHoldCanvases[idx] =
+          targetPack.routeTheme && !targetPack.customHoldMask[idx]
+            ? buildRouteThemedHoldCanvas(img, targetPack.routeTheme)
+            : null;
         targetPack.readyCount += 1;
       });
     });

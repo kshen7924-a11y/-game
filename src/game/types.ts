@@ -324,6 +324,19 @@ export interface PelvisDragState {
   startWorldPos: Vec2;
   startOffset: Vec2;
   hasMoved?: boolean;
+  /** Raw pointer displacement in world space during active pelvis drag */
+  dragDelta?: Vec2;
+  /** Normalized drag magnitude 0..1 driving elastic scale, tilt, and edge blur */
+  dragIntensity?: number;
+  /** Visual elastic torso offset along drag direction (world px) */
+  visualOffset?: Vec2;
+  /** Additional directional torso lean angle during active pelvis drag (radians) */
+  visualTilt?: number;
+  /** Volume-preserving visual torso X/Y scale factors during drag */
+  visualScaleX?: number;
+  visualScaleY?: number;
+  /** Subtle kinetic edge-blur strength (0..1) triggered on large pelvis drag amplitude */
+  edgeBlur?: number;
 }
 
 export interface RopeCatchState {

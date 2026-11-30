@@ -57,6 +57,7 @@ export function triggerHaptic(
 
 export type HapticPreset =
   | 'tick'
+  | 'controlButton'
   | 'grabHand'
   | 'grabFoot'
   | 'grabIce'
@@ -78,6 +79,10 @@ export function triggerHapticPreset(preset: HapticPreset) {
   switch (preset) {
     case 'tick':
       triggerHaptic(6, 'low');
+      break;
+    case 'controlButton':
+      // Short, crisp micro-double-pulse clearly distinct from direct limb drag tick
+      triggerHaptic([5, 18, 5], 'medium');
       break;
     case 'grabHand':
       triggerHaptic(11, 'medium');
@@ -287,6 +292,21 @@ class SoundEngine {
       data[i] = Math.random() * 2 - 1;
     }
     return buffer;
+  }
+
+  public suspendForBackground() {
+    stopHaptic();
+    if (!this.ctx || this.ctx.state !== 'running') return;
+    void this.ctx.suspend().catch(() => {
+      // Ignore suspend errors on restricted browsers
+    });
+  }
+
+  public resumeFromBackground() {
+    if (!this.initialized || !this.ctx || this.ctx.state !== 'suspended') return;
+    void this.ctx.resume().catch(() => {
+      // Ignore autoplay resume errors until next user gesture
+    });
   }
 
   public setMuted(mute: boolean) {

@@ -1,3 +1,4 @@
+import { ROUTE_SUMMIT_IMAGES } from '../visual/summitEndingImages';
 import {
   ActiveWeather,
   AltitudeDifficultyBin,
@@ -195,7 +196,7 @@ export const ROUTES: RouteConfig[] = [
     hasTutorial: true,
     palette: 'granite',
     seed: 105401,
-    summitImage: '/src/assets/images/summit_swan_slab_1795325497025.jpg',
+    summitImage: ROUTE_SUMMIT_IMAGES.kids,
     weatherStages: [
       {
         minRatio: 0,
@@ -228,7 +229,7 @@ export const ROUTES: RouteConfig[] = [
     hasTutorial: true,
     palette: 'granite',
     seed: 105602,
-    summitImage: '/src/assets/images/summit_whitehorse_ledge_1795325496686.jpg',
+    summitImage: ROUTE_SUMMIT_IMAGES.intro,
     weatherStages: [
       {
         minRatio: 0,
@@ -271,7 +272,7 @@ export const ROUTES: RouteConfig[] = [
     hasTutorial: false,
     palette: 'granite',
     seed: 155703,
-    summitImage: '/src/assets/images/summit_royal_arches_1795325497432.jpg',
+    summitImage: ROUTE_SUMMIT_IMAGES.beginner,
     weatherStages: [
       {
         minRatio: 0,
@@ -314,7 +315,7 @@ export const ROUTES: RouteConfig[] = [
     hasTutorial: false,
     palette: 'ridge',
     seed: 185804,
-    summitImage: '/src/assets/images/summit_high_exposure_1795325496909.jpg',
+    summitImage: ROUTE_SUMMIT_IMAGES['beginner-plus'],
     weatherStages: [
       {
         minRatio: 0,
@@ -367,7 +368,7 @@ export const ROUTES: RouteConfig[] = [
     hasTutorial: false,
     palette: 'ridge',
     seed: 205905,
-    summitImage: '/src/assets/images/summit_snake_dike_1795325496743.jpg',
+    summitImage: ROUTE_SUMMIT_IMAGES.intermediate,
     weatherStages: [
       {
         minRatio: 0,
@@ -420,7 +421,7 @@ export const ROUTES: RouteConfig[] = [
     hasTutorial: false,
     palette: 'slate',
     seed: 351006,
-    summitImage: '/src/assets/images/summit_moonlight_buttress_1795325496172.jpg',
+    summitImage: ROUTE_SUMMIT_IMAGES['intermediate-plus'],
     weatherStages: [
       {
         minRatio: 0,
@@ -473,7 +474,7 @@ export const ROUTES: RouteConfig[] = [
     hasTutorial: false,
     palette: 'slate',
     seed: 381007,
-    summitImage: '/src/assets/images/summit_devils_tower_1795325496204.jpg',
+    summitImage: ROUTE_SUMMIT_IMAGES.advanced,
     weatherStages: [
       {
         minRatio: 0,
@@ -526,7 +527,7 @@ export const ROUTES: RouteConfig[] = [
     hasTutorial: false,
     palette: 'slate',
     seed: 411108,
-    summitImage: '/src/assets/images/summit_lotus_tower_1795325496483.jpg',
+    summitImage: ROUTE_SUMMIT_IMAGES['advanced-crux'],
     weatherStages: [
       {
         minRatio: 0,
@@ -579,7 +580,7 @@ export const ROUTES: RouteConfig[] = [
     hasTutorial: false,
     palette: 'glacial',
     seed: 451209,
-    summitImage: '/src/assets/images/summit_eiger_north_1795325496714.jpg',
+    summitImage: ROUTE_SUMMIT_IMAGES['master-1'],
     weatherStages: [
       {
         minRatio: 0,
@@ -632,7 +633,7 @@ export const ROUTES: RouteConfig[] = [
     hasTutorial: false,
     palette: 'glacial',
     seed: 512810,
-    summitImage: '/src/assets/images/summit_matterhorn_north_1795325496381.jpg',
+    summitImage: ROUTE_SUMMIT_IMAGES['master-2'],
     weatherStages: [
       {
         minRatio: 0,
@@ -685,7 +686,7 @@ export const ROUTES: RouteConfig[] = [
     hasTutorial: false,
     palette: 'glacial',
     seed: 513311,
-    summitImage: '/src/assets/images/summit_dawn_wall_1795325496641.jpg',
+    summitImage: ROUTE_SUMMIT_IMAGES['master-3'],
     weatherStages: [
       {
         minRatio: 0,

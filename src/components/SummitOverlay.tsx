@@ -256,12 +256,25 @@ export function SummitOverlay({
           ? 'QUOTE_REVEAL'
           : 'MODAL_READY');
 
+  const [uiAssetRev, setUiAssetRev] = useState(0);
+  const [stampImgFailed, setStampImgFailed] = useState(false);
+
+  useEffect(() => {
+    return AssetRegistry.subscribe((scope) => {
+      if (scope === 'all' || scope === 'ui') {
+        setUiAssetRev((v) => v + 1);
+        setStampImgFailed(false);
+      }
+    });
+  }, []);
+
   useEffect(() => {
     setHideForView(false);
     setFallbackStep(0);
     setStageEntered(false);
     setCanAdvanceStage(false);
     setBadgeLit(false);
+    setStampImgFailed(false);
   }, [route.id, phase]);
 
   // Smooth fade-in and tap guard for Act 1 (PIONEER_REVEAL) and Act 2 (QUOTE_REVEAL)
@@ -541,6 +554,7 @@ export function SummitOverlay({
     if (resolvedStage === 'QUOTE_REVEAL') {
       const isFreeSoloRun = isFreeSolo || Boolean(assessment?.isFreeSolo);
       const quote = selectSummitQuote(route, climbStyle, isFreeSoloRun);
+      void uiAssetRev;
       const stampUrl = assessment ? AssetRegistry.getRatingStampPath(assessment.ratingGrade) : null;
 
       return (
@@ -585,11 +599,12 @@ export function SummitOverlay({
           >
             {assessment && (
               <div className="flex flex-col items-center">
-                {stampUrl ? (
+                {stampUrl && !stampImgFailed ? (
                   <img
                     src={stampUrl}
                     alt={`评级 ${assessment.ratingGrade}`}
                     referrerPolicy="no-referrer"
+                    onError={() => setStampImgFailed(true)}
                     className="h-20 w-20 object-contain drop-shadow-[0_4px_16px_rgba(0,0,0,0.65)]"
                   />
                 ) : (

@@ -1,3 +1,4 @@
+import { ReactNode, useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Anchor,
@@ -27,6 +28,10 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import {
+  CONTROL_NODE_LABELS,
+  ControlNodeId,
+} from '../game/controlHandles';
 import { hasHoldHintsEnabled } from '../game/mountain';
 import {
   ActiveWeather,
@@ -44,6 +49,14 @@ import {
   TutorialState,
   WeatherIncidentState,
 } from '../game/types';
+import { AssetRegistry } from '../visual/AssetRegistry';
+
+export interface NearbyFootStepHint {
+  limbId: LimbId;
+  limbLabel: string;
+  holdId: string;
+  holdLabel: string;
+}
 
 interface GameHUDProps {
   route: RouteConfig;
@@ -101,6 +114,12 @@ interface GameHUDProps {
   microWindow?: MicroWeatherWindow | null;
   pitchSections?: RoutePitchSection[];
   bivouacRatios?: number[];
+  overlappingControlNodes?: ControlNodeId[];
+  selectedControlNode?: ControlNodeId | null;
+  overlapSelectorPulseSeq?: number;
+  nearbyFootStepHint?: NearbyFootStepHint | null;
+  onSelectControlNode?: (node: ControlNodeId) => void;
+  onRecenterPelvis?: () => void;
 }
 
 const LIMB_ITEMS: { id: LimbId; label: string }[] = [
@@ -110,11 +129,49 @@ const LIMB_ITEMS: { id: LimbId; label: string }[] = [
   { id: 'rightFoot', label: '右脚' },
 ];
 
+const LIMB_STRAIN_ELEVATED_THRESHOLD = 0.52;
+const LIMB_STRAIN_CRITICAL_THRESHOLD = 0.65;
+
+function HudActionIcon({
+  iconKey,
+  alt,
+  fallback,
+}: {
+  iconKey: Parameters<typeof AssetRegistry.getHudIconPath>[0];
+  alt: string;
+  fallback: ReactNode;
+}) {
+  const [rev, setRev] = useState(0);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    return AssetRegistry.subscribe((scope) => {
+      if (scope === 'all' || scope === 'ui') {
+        setRev((v) => v + 1);
+        setFailed(false);
+      }
+    });
+  }, []);
+
+  void rev;
+  const src = AssetRegistry.getHudIconPath(iconKey);
+  if (!src || failed) return <>{fallback}</>;
+  return (
+    <img
+      src={src}
+      alt={alt}
+      referrerPolicy="no-referrer"
+      onError={() => setFailed(true)}
+      className="h-4 w-4 shrink-0 object-contain"
+    />
+  );
+}
+
 const getTutorialText = (tutorial: TutorialState, isFreeSolo = false): string => {
   if (tutorial.variant === 'advanced') {
     const advTexts: Record<number, string> = {
       0: '进阶教学 1/4 · 双击手脚关节或将其拖至空处，可独立松开支点',
-      1: '进阶教学 2/4 · 拖动腰部安全带环可手动移重心，轻点腰部恢复回中',
+      1: '进阶教学 2/4 · 拖动腰部安全带环可手动移重心，双击腰部恢复回中',
       2: '进阶教学 3/4 · 遇侧拉点可拖腰反向倾压；三点稳固可点左侧「甩臂」',
       3: '进阶教学 4/4 · 已掌握进阶操作，继续向顶峰攀登！',
     };
@@ -185,7 +242,23 @@ export function GameHUD({
   microWindow = null,
   pitchSections = [],
   bivouacRatios = [],
+  overlappingControlNodes = [],
+  selectedControlNode = null,
+  overlapSelectorPulseSeq = 0,
+  nearbyFootStepHint = null,
+  onSelectControlNode,
+  onRecenterPelvis,
 }: GameHUDProps) {
+  const [selectorPulsing, setSelectorPulsing] = useState(false);
+
+  useEffect(() => {
+    if (overlapSelectorPulseSeq <= 0) return;
+    setSelectorPulsing(true);
+    const timer = window.setTimeout(() => {
+      setSelectorPulsing(false);
+    }, 420);
+    return () => window.clearTimeout(timer);
+  }, [overlapSelectorPulseSeq]);
   const showHoldHints = hasHoldHintsEnabled(route);
   const staminaPct = Math.round((climber.stamina / climber.maxStamina) * 100);
   const rateRounded = Math.round(staminaRatePerSec * 10) / 10;
@@ -517,6 +590,16 @@ export function GameHUD({
             <div className="max-w-full truncate border border-red-400/55 bg-[#141820]/88 px-2.5 py-0.5 text-[11px] font-medium text-red-300">
               {activeDragReason}
             </div>
+          ) : nearbyFootStepHint && !isReadingRoute && !climber.isFalling && !climber.dynoFlight ? (
+            <div className="hud-breathing-lamp inline-flex max-w-full items-center gap-1.5 border bg-[#0E1E1B]/90 px-2.5 py-0.5 text-[11px] font-medium text-emerald-100 backdrop-blur-sm">
+              <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-emerald-400 opacity-75" />
+                <span className="relative inline-flex h-2 w-2 rounded-full bg-emerald-300" />
+              </span>
+              <span className="truncate">
+                附近可踩「{nearbyFootStepHint.holdLabel}」· 尝试用{nearbyFootStepHint.limbLabel}踩上
+              </span>
+            </div>
           ) : microWindow && !isReadingRoute ? (
             <div
               className={`max-w-full border px-2.5 py-0.5 shadow-sm backdrop-blur-sm ${
@@ -658,7 +741,7 @@ export function GameHUD({
 
       {/* Mid-Lower-Left Tactical Action Rail: Roadbook / Shake-Out OR Roadbook Camera & Review */}
       <div
-        className="pointer-events-auto fixed flex flex-col items-start gap-1.5"
+        className="pointer-events-auto fixed flex max-h-[calc(100dvh-15.5rem)] flex-col items-start gap-1.5 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         style={{
           left: 'max(0.5rem, env(safe-area-inset-left))',
           bottom: 'calc(max(0.5rem, env(safe-area-inset-bottom)) + 5.2rem)',
@@ -745,7 +828,11 @@ export function GameHUD({
                 title="路书读线 (空格)"
                 className="flex min-h-[54px] w-[54px] flex-col items-center justify-center gap-0.5 border border-sky-400/50 bg-[#141820]/86 px-1 py-1.5 text-[11px] font-semibold text-sky-200 backdrop-blur-sm transition-colors hover:bg-sky-500/25 active:scale-95"
               >
-                <Compass className="h-4 w-4 shrink-0" />
+                <HudActionIcon
+                  iconKey="roadbook"
+                  alt="路书"
+                  fallback={<Compass className="h-4 w-4 shrink-0" />}
+                />
                 <span className="leading-none whitespace-nowrap">路书</span>
                 {betaPinsCount > 0 && (
                   <span className="text-[9px] leading-none text-sky-300/90 font-mono-tabular">
@@ -761,7 +848,11 @@ export function GameHUD({
                 title="三点稳固 · 单手甩臂回耐 (R)"
                 className="flex min-h-[54px] w-[54px] flex-col items-center justify-center gap-0.5 border border-emerald-400/60 bg-[#0F1F1B]/90 px-1 py-1.5 text-[11px] font-semibold text-emerald-200 backdrop-blur-sm transition-colors hover:bg-emerald-500/25 active:scale-95"
               >
-                <RefreshCw className="h-4 w-4 shrink-0" />
+                <HudActionIcon
+                  iconKey="shake"
+                  alt="甩臂"
+                  fallback={<RefreshCw className="h-4 w-4 shrink-0" />}
+                />
                 <span className="leading-none whitespace-nowrap">甩臂</span>
                 <span className="text-[9px] leading-none text-emerald-300/90">回耐</span>
               </button>
@@ -857,7 +948,7 @@ export function GameHUD({
 
       {/* Lower-Right Thumb Rail: Piton / Chalk OR Roadbook Edit & Confirm */}
       <div
-        className="pointer-events-auto fixed flex flex-col items-end gap-2"
+        className="pointer-events-auto fixed flex max-h-[calc(100dvh-4.5rem)] flex-col items-end gap-2 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         style={{
           right: 'max(0.5rem, env(safe-area-inset-right))',
           bottom: 'max(0.85rem, env(safe-area-inset-bottom))',
@@ -936,7 +1027,12 @@ export function GameHUD({
             <button
               type="button"
               onClick={onPlacePiton}
-              disabled={climber.pitonsLeft <= 0 || climber.isFalling || isReadingRoute}
+              disabled={
+                climber.pitonsLeft <= 0 ||
+                climber.isFalling ||
+                climber.dynoFlight !== null ||
+                isReadingRoute
+              }
               title="打入岩钉固定保护点"
               className={`flex min-h-[60px] w-[56px] flex-col items-center justify-center gap-0.5 border px-1 py-1.5 backdrop-blur-sm transition-colors active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 ${
                 tutorial.active && tutorial.variant === 'basic' && tutorial.step === 2
@@ -944,7 +1040,11 @@ export function GameHUD({
                   : 'border-orange-500/55 bg-[#1C1614]/88 text-orange-200 hover:bg-orange-600/35'
               }`}
             >
-              <Anchor className="h-4 w-4 shrink-0" />
+              <HudActionIcon
+                iconKey="piton"
+                alt="岩钉"
+                fallback={<Anchor className="h-4 w-4 shrink-0" />}
+              />
               <span className="text-[11px] font-semibold leading-none whitespace-nowrap">岩钉</span>
               <span className="text-[10px] font-bold leading-none text-orange-300 font-mono-tabular">
                 ×{climber.pitonsLeft}
@@ -954,7 +1054,12 @@ export function GameHUD({
             <button
               type="button"
               onClick={onApplyChalk}
-              disabled={climber.chalkUses <= 0 || climber.isFalling || isReadingRoute}
+              disabled={
+                climber.chalkUses <= 0 ||
+                climber.isFalling ||
+                climber.dynoFlight !== null ||
+                isReadingRoute
+              }
               title="涂抹镁粉提升抓力"
               className={`flex min-h-[60px] w-[56px] flex-col items-center justify-center gap-0.5 border px-1 py-1.5 backdrop-blur-sm transition-colors active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 ${
                 tutorial.active && tutorial.variant === 'basic' && tutorial.step === 3
@@ -962,7 +1067,11 @@ export function GameHUD({
                   : 'border-white/25 bg-[#141820]/88 text-slate-100 hover:bg-white/20'
               }`}
             >
-              <Feather className="h-4 w-4 shrink-0" />
+              <HudActionIcon
+                iconKey="chalk"
+                alt="镁粉"
+                fallback={<Feather className="h-4 w-4 shrink-0" />}
+              />
               <span className="text-[11px] font-semibold leading-none whitespace-nowrap">镁粉</span>
               <span className="text-[10px] font-bold leading-none text-slate-300 font-mono-tabular">
                 ×{climber.chalkUses}
@@ -971,6 +1080,123 @@ export function GameHUD({
           </>
         )}
       </div>
+
+      {/* =====================================================================
+          CONTEXTUAL OVERLAP CONTROL SELECTOR (Strictly Hidden When No Overlap)
+         ===================================================================== */}
+      {overlappingControlNodes.length >= 2 &&
+        !isReadingRoute &&
+        !climber.isFalling &&
+        !climber.dynoFlight &&
+        !introActive &&
+        onSelectControlNode && (() => {
+          const hasPelvisInOverlap = overlappingControlNodes.includes('pelvis');
+          const pelvisShifted =
+            Math.hypot(climber.pelvisOffset?.x ?? 0, climber.pelvisOffset?.y ?? 0) > 3;
+          return (
+            <div
+              onPointerDown={(e) => e.stopPropagation()}
+              className="pointer-events-auto fixed left-1/2 z-20 flex max-w-[calc(100vw-9.5rem)] -translate-x-1/2 items-center justify-center"
+              style={{
+                bottom: 'max(0.4rem, env(safe-area-inset-bottom))',
+              }}
+            >
+              <div
+                className={`flex max-w-full flex-wrap items-center justify-center gap-1 border bg-[#141820]/88 p-0.5 shadow-md backdrop-blur-sm transition-all duration-150 ${
+                  selectorPulsing
+                    ? 'scale-[1.04] border-amber-300/90 ring-2 ring-amber-400/55'
+                    : 'border-white/18'
+                }`}
+              >
+                {overlappingControlNodes.map((nodeId) => {
+                  const isPelvis = nodeId === 'pelvis';
+                  const isSelected = selectedControlNode === nodeId;
+                  const limb = !isPelvis ? climber.limbs[nodeId] : null;
+                  const strain = limb ? Math.max(0, Math.min(1, limb.strain)) : 0;
+                  const isCriticalStrain = !isPelvis && strain >= LIMB_STRAIN_CRITICAL_THRESHOLD;
+                  const isElevatedStrain =
+                    !isPelvis && !isCriticalStrain && strain >= LIMB_STRAIN_ELEVATED_THRESHOLD;
+                  const strainLevel = isCriticalStrain
+                    ? 'critical'
+                    : isElevatedStrain
+                      ? 'elevated'
+                      : 'normal';
+                  const dotColor = isPelvis
+                    ? 'bg-sky-400'
+                    : isCriticalStrain
+                      ? 'bg-red-300'
+                      : isElevatedStrain
+                        ? 'bg-orange-400'
+                        : limb && limb.holdId === null
+                          ? 'bg-sky-300'
+                          : 'bg-amber-300/85';
+                  const buttonToneClass = isCriticalStrain
+                    ? isSelected
+                      ? 'hud-limb-strain-critical text-red-50 ring-1 ring-amber-300/90'
+                      : 'hud-limb-strain-critical text-red-100'
+                    : isSelected
+                      ? isPelvis
+                        ? 'border-sky-400 bg-sky-500/28 text-sky-100'
+                        : isElevatedStrain
+                          ? 'border-orange-400 bg-orange-500/30 text-orange-50'
+                          : 'border-amber-400 bg-amber-500/28 text-amber-100'
+                      : isElevatedStrain
+                        ? 'border-orange-400/65 bg-orange-500/18 text-orange-100 hover:border-orange-300/80 hover:bg-orange-500/28'
+                        : 'border-white/12 bg-white/5 text-slate-200 hover:border-white/28 hover:bg-white/12';
+                  return (
+                    <button
+                      key={nodeId}
+                      type="button"
+                      onClick={() => onSelectControlNode(nodeId)}
+                      aria-pressed={isSelected}
+                      data-strain-level={strainLevel}
+                      title={
+                        isPelvis
+                          ? '选择重心控制，随后在角色附近拖动即可调整重心'
+                          : isCriticalStrain
+                            ? `${CONTROL_NODE_LABELS[nodeId]}压力濒临极限！点击切换并尽快卸力或换点`
+                            : `选择${CONTROL_NODE_LABELS[nodeId]}，可直接点目标岩点或在角色附近拖动`
+                      }
+                      className={`relative flex min-h-[30px] min-w-[44px] items-center justify-center gap-1 overflow-hidden border px-2 py-0.5 text-[10px] font-semibold whitespace-nowrap transition-colors active:scale-95 ${buttonToneClass}`}
+                    >
+                      {isCriticalStrain ? (
+                        <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+                          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-red-400 opacity-85" />
+                          <span className="relative inline-flex h-2 w-2 rounded-full bg-red-300" />
+                        </span>
+                      ) : (
+                        <span
+                          aria-hidden="true"
+                          className={`h-1.5 w-1.5 shrink-0 ${dotColor}`}
+                        />
+                      )}
+                      <span>{CONTROL_NODE_LABELS[nodeId]}</span>
+                      {(isCriticalStrain || isElevatedStrain) && (
+                        <span
+                          aria-hidden="true"
+                          className={`pointer-events-none absolute bottom-0 left-0 h-[2px] ${
+                            isCriticalStrain ? 'bg-red-400' : 'bg-orange-400/85'
+                          }`}
+                          style={{ width: `${Math.round(strain * 100)}%` }}
+                        />
+                      )}
+                    </button>
+                  );
+                })}
+                {hasPelvisInOverlap && pelvisShifted && onRecenterPelvis && (
+                  <button
+                    type="button"
+                    onClick={onRecenterPelvis}
+                    title="一键恢复居中重心"
+                    className="flex min-h-[30px] items-center justify-center border border-sky-400/35 bg-sky-950/60 px-1.5 py-0.5 text-[10px] font-semibold text-sky-200 whitespace-nowrap transition-colors hover:bg-sky-500/25 active:scale-95"
+                  >
+                    回中
+                  </button>
+                )}
+              </div>
+            </div>
+          );
+        })()}
     </div>
   );
 }

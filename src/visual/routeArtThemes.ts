@@ -1,5 +1,6 @@
 import { RouteId } from '../game/types';
 import { VisualAtmosphereGrade } from './artPackAssets';
+import { ROUTE_SUMMIT_IMAGES } from './summitEndingImages';
 
 export type RouteGeologyKind =
   | 'swan_slab'
@@ -88,7 +89,7 @@ export interface RouteArtTheme {
 export const ROUTE_ART_THEMES: Record<RouteId, RouteArtTheme> = {
   kids: {
     routeId: 'kids',
-    wideEndingUrl: '/src/assets/images/summit_swan_slab_1795325497025.jpg',
+    wideEndingUrl: ROUTE_SUMMIT_IMAGES.kids,
     wideFocalX: 0.54,
     wideFocalY: 0.25,
     wideDissolveStartScale: 1.32,
@@ -136,7 +137,7 @@ export const ROUTE_ART_THEMES: Record<RouteId, RouteArtTheme> = {
   },
   intro: {
     routeId: 'intro',
-    wideEndingUrl: '/src/assets/images/summit_whitehorse_ledge_1795325496686.jpg',
+    wideEndingUrl: ROUTE_SUMMIT_IMAGES.intro,
     wideFocalX: 0.48,
     wideFocalY: 0.28,
     wideDissolveStartScale: 1.32,
@@ -184,7 +185,7 @@ export const ROUTE_ART_THEMES: Record<RouteId, RouteArtTheme> = {
   },
   beginner: {
     routeId: 'beginner',
-    wideEndingUrl: '/src/assets/images/summit_royal_arches_1795325497432.jpg',
+    wideEndingUrl: ROUTE_SUMMIT_IMAGES.beginner,
     wideFocalX: 0.37,
     wideFocalY: 0.2,
     wideDissolveStartScale: 1.32,
@@ -232,7 +233,7 @@ export const ROUTE_ART_THEMES: Record<RouteId, RouteArtTheme> = {
   },
   'beginner-plus': {
     routeId: 'beginner-plus',
-    wideEndingUrl: '/src/assets/images/summit_high_exposure_1795325496909.jpg',
+    wideEndingUrl: ROUTE_SUMMIT_IMAGES['beginner-plus'],
     wideFocalX: 0.62,
     wideFocalY: 0.25,
     wideDissolveStartScale: 1.32,
@@ -280,7 +281,7 @@ export const ROUTE_ART_THEMES: Record<RouteId, RouteArtTheme> = {
   },
   intermediate: {
     routeId: 'intermediate',
-    wideEndingUrl: '/src/assets/images/summit_snake_dike_1795325496743.jpg',
+    wideEndingUrl: ROUTE_SUMMIT_IMAGES.intermediate,
     wideFocalX: 0.55,
     wideFocalY: 0.24,
     wideDissolveStartScale: 1.32,
@@ -328,7 +329,7 @@ export const ROUTE_ART_THEMES: Record<RouteId, RouteArtTheme> = {
   },
   'intermediate-plus': {
     routeId: 'intermediate-plus',
-    wideEndingUrl: '/src/assets/images/summit_moonlight_buttress_1795325496172.jpg',
+    wideEndingUrl: ROUTE_SUMMIT_IMAGES['intermediate-plus'],
     wideFocalX: 0.54,
     wideFocalY: 0.22,
     wideDissolveStartScale: 1.32,
@@ -378,7 +379,7 @@ export const ROUTE_ART_THEMES: Record<RouteId, RouteArtTheme> = {
   },
   advanced: {
     routeId: 'advanced',
-    wideEndingUrl: '/src/assets/images/summit_devils_tower_1795325496204.jpg',
+    wideEndingUrl: ROUTE_SUMMIT_IMAGES.advanced,
     wideFocalX: 0.4,
     wideFocalY: 0.24,
     wideDissolveStartScale: 1.32,
@@ -426,7 +427,7 @@ export const ROUTE_ART_THEMES: Record<RouteId, RouteArtTheme> = {
   },
   'advanced-crux': {
     routeId: 'advanced-crux',
-    wideEndingUrl: '/src/assets/images/summit_lotus_tower_1795325496483.jpg',
+    wideEndingUrl: ROUTE_SUMMIT_IMAGES['advanced-crux'],
     wideFocalX: 0.5,
     wideFocalY: 0.16,
     wideDissolveStartScale: 1.34,
@@ -475,7 +476,7 @@ export const ROUTE_ART_THEMES: Record<RouteId, RouteArtTheme> = {
   },
   'master-1': {
     routeId: 'master-1',
-    wideEndingUrl: '/src/assets/images/summit_eiger_north_1795325496714.jpg',
+    wideEndingUrl: ROUTE_SUMMIT_IMAGES['master-1'],
     wideFocalX: 0.54,
     wideFocalY: 0.21,
     wideDissolveStartScale: 1.32,
@@ -524,7 +525,7 @@ export const ROUTE_ART_THEMES: Record<RouteId, RouteArtTheme> = {
   },
   'master-2': {
     routeId: 'master-2',
-    wideEndingUrl: '/src/assets/images/summit_matterhorn_north_1795325496381.jpg',
+    wideEndingUrl: ROUTE_SUMMIT_IMAGES['master-2'],
     wideFocalX: 0.49,
     wideFocalY: 0.21,
     wideDissolveStartScale: 1.32,
@@ -574,7 +575,7 @@ export const ROUTE_ART_THEMES: Record<RouteId, RouteArtTheme> = {
   },
   'master-3': {
     routeId: 'master-3',
-    wideEndingUrl: '/src/assets/images/summit_dawn_wall_1795325496641.jpg',
+    wideEndingUrl: ROUTE_SUMMIT_IMAGES['master-3'],
     wideFocalX: 0.47,
     wideFocalY: 0.18,
     wideDissolveStartScale: 1.34,

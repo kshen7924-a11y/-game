@@ -33,6 +33,21 @@ function shadeHex(hex: string, delta: number): string {
   return `#${toHex(adjust(r))}${toHex(adjust(g))}${toHex(adjust(b))}`;
 }
 
+function parseShadowRgba(color: string): [number, number, number, number] {
+  const m = color.match(
+    /rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i
+  );
+  if (m) {
+    return [
+      Math.max(0, Math.min(255, Number(m[1]))),
+      Math.max(0, Math.min(255, Number(m[2]))),
+      Math.max(0, Math.min(255, Number(m[3]))),
+      m[4] !== undefined ? Math.max(0.05, Math.min(0.95, Number(m[4]))) : 0.36,
+    ];
+  }
+  return [24, 52, 68, 0.36];
+}
+
 /**
  * Tapered anatomical capsule between two IK joints (wider near origin muscle, slimmer toward distal joint).
  * Produces a more athletic, sculpted silhouette than uniform-width sticks while remaining 100% locked to IK joints.
@@ -167,6 +182,24 @@ export interface ClimberRenderRig {
   castShadowColor?: string;
   castShadowOffsetX?: number;
   castShadowOffsetY?: number;
+  /** Dynamic 2.5D drop-shadow parameters driven by climber wall distance & light source angle */
+  dynamicShadow?: {
+    dirX: number;
+    dirY: number;
+    castScale: number;
+    wallDistance: number;
+    sharpness: number;
+  };
+  /** Visual offset, volume-preserving scale & kinetic edge blur during active pelvis drag */
+  pelvisVisualFx?: {
+    offsetX: number;
+    offsetY: number;
+    scaleX: number;
+    scaleY: number;
+    edgeBlur: number;
+    dirX: number;
+    dirY: number;
+  };
   /** Climber gender silhouette variant (visual only; IK & hitboxes remain identical) */
   gender?: ClimberGender;
 }
@@ -214,60 +247,207 @@ export function renderClimberCharacter(
     castShadowColor = 'rgba(28, 56, 70, 0.36)',
     castShadowOffsetX = 9,
     castShadowOffsetY = 12,
+    dynamicShadow,
+    pelvisVisualFx,
     gender = 'male',
   } = rig;
 
+  const fxOffX = pelvisVisualFx?.offsetX ?? 0;
+  const fxOffY = pelvisVisualFx?.offsetY ?? 0;
+  const fxScaleX = pelvisVisualFx?.scaleX ?? 1;
+  const fxScaleY = pelvisVisualFx?.scaleY ?? 1;
+  const fxEdgeBlur = pelvisVisualFx?.edgeBlur ?? 0;
+  const fxDirX = pelvisVisualFx?.dirX ?? 0;
+  const fxDirY = pelvisVisualFx?.dirY ?? 0;
+
   const isFemale = gender === 'female';
-  const { leftHand, rightHand } = climber.limbs;
-  const artPack = getDecodedCharacterArtPack(skin.artPackId ?? skin.id);
+  const { leftHand, rightHand, leftFoot, rightFoot } = climber.limbs;
+  const artPack = getDecodedCharacterArtPack(skin.artPackId ?? skin.id, gender);
   const basePants = skin.pants ?? '#334155';
   const baseShoe = skin.shoe ?? '#F59E0B';
   const headgear = skin.headgear ?? 'beanie';
   const packStyle = skin.packStyle ?? 'alpine';
   const legOutline = 1.65;
 
-  // 0. Cairn-Style Crisp Wall-Projected Cel Cast Shadow (grounds climber directly onto cliff face)
+  // 0. Dynamic 2.5D Wall-Projected Drop-Shadow (shifts per body-part wall distance & live light angle)
   if (phase !== 'SUMMIT') {
+    const fallbackLen = Math.max(1, Math.hypot(castShadowOffsetX, castShadowOffsetY));
+    const dirX = dynamicShadow ? dynamicShadow.dirX : castShadowOffsetX / fallbackLen;
+    const dirY = dynamicShadow ? dynamicShadow.dirY : castShadowOffsetY / fallbackLen;
+    const castScale = dynamicShadow ? dynamicShadow.castScale : fallbackLen;
+    const bodyDepth = Math.max(0.24, Math.min(2.6, dynamicShadow ? dynamicShadow.wallDistance : 0.85));
+    const sharpness = Math.max(0.2, Math.min(1, dynamicShadow ? dynamicShadow.sharpness : 0.82));
+
+    const [sr, sg, sb, baseAlpha] = parseShadowRgba(castShadowColor);
+    const distanceFade = 1 / (1 + Math.max(0, bodyDepth - 0.5) * 0.44);
+    const coreAlpha = Math.max(0.1, Math.min(0.62, baseAlpha * (0.62 + sharpness * 0.5) * distanceFade));
+    const penumbraAlpha = Math.max(
+      0.04,
+      Math.min(0.28, coreAlpha * (0.3 + (1 - sharpness) * 0.24 + Math.min(0.18, bodyDepth * 0.08)))
+    );
+    const penumbraExpand = 1.8 + bodyDepth * 3.1 + (1 - sharpness) * 3.6;
+
+    const project = (pt: Vec2, depth: number): Vec2 => {
+      const distPx = depth * castScale;
+      return {
+        x: pt.x + dirX * distPx,
+        y: pt.y + dirY * distPx,
+      };
+    };
+
+    const isAirborne = climber.isFalling || Boolean(climber.dynoFlight);
+    const getLimbDepths = (
+      limb: typeof leftHand,
+      isFoot: boolean,
+      dropAmt: number
+    ): { jointDepth: number; endDepth: number; grounded: boolean } => {
+      const grounded = limb.holdId !== null && !limb.isDragging && !isAirborne;
+      if (grounded) {
+        return {
+          jointDepth: bodyDepth * (isFoot ? Math.max(0.28, 0.62 - dropAmt * 0.24) : 0.56),
+          endDepth: 0.07,
+          grounded: true,
+        };
+      }
+      if (limb.isDragging) {
+        return {
+          jointDepth: bodyDepth * 0.88,
+          endDepth: Math.max(0.62, bodyDepth * 0.98),
+          grounded: false,
+        };
+      }
+      return {
+        jointDepth: bodyDepth * (isAirborne ? 0.96 : 0.78),
+        endDepth: bodyDepth * (isAirborne ? 0.94 : 0.58),
+        grounded: false,
+      };
+    };
+
+    const lhDepths = getLimbDepths(leftHand, false, 0);
+    const rhDepths = getLimbDepths(rightHand, false, 0);
+    const lfDepths = getLimbDepths(leftFoot, true, visDropL);
+    const rfDepths = getLimbDepths(rightFoot, true, visDropR);
+
+    const lsDepth = bodyDepth * Math.max(0.42, 0.92 + visTwist * 0.24);
+    const rsDepth = bodyDepth * Math.max(0.42, 0.92 - visTwist * 0.24);
+    const lhHipDepth = bodyDepth * Math.max(0.38, 0.88 + visTwist * 0.26);
+    const rhHipDepth = bodyDepth * Math.max(0.38, 0.88 - visTwist * 0.26);
+
+    const pLeftShoulder = project(joints.leftShoulder, lsDepth);
+    const pRightShoulder = project(joints.rightShoulder, rsDepth);
+    const pLeftHip = project(joints.leftHip, lhHipDepth);
+    const pRightHip = project(joints.rightHip, rhHipDepth);
+
+    const pLhJoint = project(lhDrawJoint, lhDepths.jointDepth);
+    const pLhEnd = project(lhDrawEnd, lhDepths.endDepth);
+    const pRhJoint = project(rhDrawJoint, rhDepths.jointDepth);
+    const pRhEnd = project(rhDrawEnd, rhDepths.endDepth);
+
+    const pLfJoint = project(lfIK.joint, lfDepths.jointDepth);
+    const pLfEnd = project(lfIK.end, lfDepths.endDepth);
+    const pRfJoint = project(rfIK.joint, rfDepths.jointDepth);
+    const pRfEnd = project(rfIK.end, rfDepths.endDepth);
+
+    const torsoWorld = {
+      x: climber.torsoPos.x + fxOffX,
+      y: climber.torsoPos.y + breathY + fxOffY,
+    };
+    const pTorso = project(torsoWorld, bodyDepth);
+    const pPack = project(torsoWorld, bodyDepth * 1.16);
+    const headLocalX = -visTwist * 1.8 * fxScaleX;
+    const headLocalY = -32.5 * fxScaleY;
+    const cosL = Math.cos(visLean);
+    const sinL = Math.sin(visLean);
+    const headWorld = {
+      x: torsoWorld.x + headLocalX * cosL - headLocalY * sinL,
+      y: torsoWorld.y + headLocalX * sinL + headLocalY * cosL,
+    };
+    const pHead = project(headWorld, bodyDepth * 0.9);
+    const shadowScale = 1 + Math.max(0, bodyDepth - 0.5) * 0.08;
+
+    const drawShadowSilhouette = (fillColor: string, extraWidth: number) => {
+      ctx.fillStyle = fillColor;
+      ctx.strokeStyle = fillColor;
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+
+      // Legs
+      ctx.lineWidth = 9.4 + extraWidth;
+      ctx.beginPath();
+      ctx.moveTo(pLeftHip.x, pLeftHip.y);
+      ctx.lineTo(pLfJoint.x, pLfJoint.y);
+      ctx.lineTo(pLfEnd.x, pLfEnd.y);
+      ctx.moveTo(pRightHip.x, pRightHip.y);
+      ctx.lineTo(pRfJoint.x, pRfJoint.y);
+      ctx.lineTo(pRfEnd.x, pRfEnd.y);
+      ctx.stroke();
+
+      // Arms
+      ctx.lineWidth = 7.4 + extraWidth;
+      ctx.beginPath();
+      ctx.moveTo(pLeftShoulder.x, pLeftShoulder.y);
+      ctx.lineTo(pLhJoint.x, pLhJoint.y);
+      ctx.lineTo(pLhEnd.x, pLhEnd.y);
+      ctx.moveTo(pRightShoulder.x, pRightShoulder.y);
+      ctx.lineTo(pRhJoint.x, pRhJoint.y);
+      ctx.lineTo(pRhEnd.x, pRhEnd.y);
+      ctx.stroke();
+
+      // Torso silhouette
+      ctx.save();
+      ctx.translate(pTorso.x, pTorso.y);
+      ctx.rotate(visLean);
+      const tw = (15 * (1 - Math.abs(visTwist) * 0.14) + extraWidth * 0.5) * shadowScale;
+      const th = (22 + extraWidth * 0.5) * shadowScale;
+      ctx.beginPath();
+      ctx.roundRect(-tw, -th - 2, tw * 2, th * 2, 8);
+      ctx.fill();
+      ctx.restore();
+
+      // Protruding alpine pack shadow (shifted slightly further along light ray for 2.5D volume)
+      ctx.save();
+      ctx.translate(pPack.x, pPack.y);
+      ctx.rotate(visLean);
+      const pw = (11.5 * (1 - Math.abs(visTwist) * 0.16) + extraWidth * 0.45) * shadowScale;
+      const ph = (13.5 + extraWidth * 0.45) * shadowScale;
+      ctx.beginPath();
+      ctx.roundRect(-pw - visTwist * 3.2, -ph - 5, pw * 2, ph * 2, 6);
+      ctx.fill();
+      ctx.restore();
+
+      // Head silhouette
+      ctx.beginPath();
+      ctx.arc(pHead.x, pHead.y, (9.8 + extraWidth * 0.45) * shadowScale, 0, Math.PI * 2);
+      ctx.fill();
+    };
+
     ctx.save();
-    ctx.translate(castShadowOffsetX, castShadowOffsetY);
-    ctx.fillStyle = castShadowColor;
-    ctx.strokeStyle = castShadowColor;
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
+    // Pass 1: Soft distance-widened penumbra
+    drawShadowSilhouette(`rgba(${sr}, ${sg}, ${sb}, ${penumbraAlpha.toFixed(3)})`, penumbraExpand);
+    // Pass 2: Crisp core cast shadow
+    drawShadowSilhouette(`rgba(${sr}, ${sg}, ${sb}, ${coreAlpha.toFixed(3)})`, 0);
 
-    // Limb shadow strokes
-    ctx.lineWidth = 9.5;
-    ctx.beginPath();
-    ctx.moveTo(joints.leftHip.x, joints.leftHip.y);
-    ctx.lineTo(lfIK.joint.x, lfIK.joint.y);
-    ctx.lineTo(lfIK.end.x, lfIK.end.y);
-    ctx.moveTo(joints.rightHip.x, joints.rightHip.y);
-    ctx.lineTo(rfIK.joint.x, rfIK.joint.y);
-    ctx.lineTo(rfIK.end.x, rfIK.end.y);
-    ctx.stroke();
-
-    ctx.lineWidth = 7.6;
-    ctx.beginPath();
-    ctx.moveTo(joints.leftShoulder.x, joints.leftShoulder.y);
-    ctx.lineTo(lhDrawJoint.x, lhDrawJoint.y);
-    ctx.lineTo(lhDrawEnd.x, lhDrawEnd.y);
-    ctx.moveTo(joints.rightShoulder.x, joints.rightShoulder.y);
-    ctx.lineTo(rhDrawJoint.x, rhDrawJoint.y);
-    ctx.lineTo(rhDrawEnd.x, rhDrawEnd.y);
-    ctx.stroke();
-
-    // Torso, backpack & head cast shadow silhouette
-    ctx.save();
-    ctx.translate(climber.torsoPos.x, climber.torsoPos.y + breathY);
-    ctx.rotate(visLean);
-    ctx.beginPath();
-    ctx.roundRect(-15, -24, 30, 44, 8);
-    ctx.fill();
-    ctx.beginPath();
-    ctx.arc(-visTwist * 1.8, -32.5, 10, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.restore();
-
+    // Pass 3: Tight contact occlusion under anchored hands & feet pressing against the rock
+    const contactAlpha = Math.min(0.58, coreAlpha * 0.92);
+    ctx.fillStyle = `rgba(${sr}, ${sg}, ${sb}, ${contactAlpha.toFixed(3)})`;
+    const groundedContacts: { pos: Vec2; rx: number; ry: number }[] = [];
+    if (lhDepths.grounded) groundedContacts.push({ pos: lhDrawEnd, rx: 5.8, ry: 4.6 });
+    if (rhDepths.grounded) groundedContacts.push({ pos: rhDrawEnd, rx: 5.8, ry: 4.6 });
+    if (lfDepths.grounded) groundedContacts.push({ pos: lfIK.end, rx: 7.4, ry: 4.8 });
+    if (rfDepths.grounded) groundedContacts.push({ pos: rfIK.end, rx: 7.4, ry: 4.8 });
+    for (const c of groundedContacts) {
+      ctx.beginPath();
+      ctx.ellipse(
+        c.pos.x + dirX * 1.9,
+        c.pos.y + dirY * 1.9,
+        c.rx,
+        c.ry,
+        Math.atan2(dirY, dirX) * 0.25,
+        0,
+        Math.PI * 2
+      );
+      ctx.fill();
+    }
     ctx.restore();
   }
 
@@ -590,9 +770,38 @@ export function renderClimberCharacter(
   }
 
   // 3. Articulated 2.5D Torso, Technical Jacket, Harness, Pack, Scarf & Head
+  // Subtle kinetic edge-blur trailing silhouette when pelvis drag magnitude is high
+  if (fxEdgeBlur > 0.04) {
+    const echoSteps = [
+      { dist: 4.4, alpha: 0.14 * fxEdgeBlur, blur: 7 + fxEdgeBlur * 6 },
+      { dist: 2.1, alpha: 0.22 * fxEdgeBlur, blur: 4 + fxEdgeBlur * 4 },
+    ];
+    for (const step of echoSteps) {
+      ctx.save();
+      ctx.translate(
+        climber.torsoPos.x + fxOffX - fxDirX * step.dist * fxEdgeBlur,
+        climber.torsoPos.y + breathY + fxOffY - fxDirY * step.dist * fxEdgeBlur
+      );
+      ctx.rotate(visLean);
+      ctx.scale(fxScaleX, fxScaleY);
+      ctx.globalAlpha = step.alpha;
+      ctx.shadowColor = rimColor;
+      ctx.shadowBlur = step.blur;
+      ctx.fillStyle = skin.jacket;
+      ctx.beginPath();
+      ctx.roundRect(-15.5, -24, 31, 45, 9);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(-visTwist * 1.8, -32.5, 10.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+  }
+
   ctx.save();
-  ctx.translate(climber.torsoPos.x, climber.torsoPos.y + breathY);
+  ctx.translate(climber.torsoPos.x + fxOffX, climber.torsoPos.y + breathY + fxOffY);
   ctx.rotate(visLean);
+  ctx.scale(fxScaleX, fxScaleY);
 
   const hipTwistScale = 1 - Math.abs(visTwist) * 0.22;
   const shoulderTwistScale = 1 - Math.abs(visTwist) * 0.14;

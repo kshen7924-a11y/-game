@@ -533,22 +533,31 @@ export function TitleOverlay({
   const detailWeatherSummary = detailRoute
     ? Array.from(new Set(detailRoute.weatherStages.map((s) => s.label))).join(' → ')
     : '';
-  const detailWideSrc = detailRoute
-    ? AssetRegistry.getWideEndingPath(detailRoute.palette, detailRoute.id)
-    : '';
   const [uiAssetRev, setUiAssetRev] = useState(0);
   const [titleLogoFailed, setTitleLogoFailed] = useState(false);
   const [stageBgFailed, setStageBgFailed] = useState(false);
+  const [dailyBannerFailed, setDailyBannerFailed] = useState(false);
+  const [dailyEmblemFailed, setDailyEmblemFailed] = useState(false);
+  const [failedLoadoutIcons, setFailedLoadoutIcons] = useState<Record<string, boolean>>({});
 
   useEffect(() => {
     return AssetRegistry.subscribe((scope) => {
-      if (scope === 'all' || scope === 'ui') {
+      if (scope === 'all' || scope === 'ui' || scope === 'walls') {
         setUiAssetRev((v) => v + 1);
         setTitleLogoFailed(false);
         setStageBgFailed(false);
+        setDailyBannerFailed(false);
+        setDailyEmblemFailed(false);
+        setFailedLoadoutIcons({});
+        setDetailImgFailed(false);
       }
     });
   }, []);
+
+  const detailWideSrc = useMemo(() => {
+    void uiAssetRev;
+    return detailRoute ? AssetRegistry.getWideEndingPath(detailRoute.palette, detailRoute.id) : '';
+  }, [detailRoute, uiAssetRev]);
 
   const titleLogoUrl = useMemo(() => {
     void uiAssetRev;
@@ -706,22 +715,24 @@ export function TitleOverlay({
                 onClick={() => handleOpenRouteDetail(dailyRoute)}
                 className="group relative flex min-h-[68px] w-full items-center justify-between gap-4 overflow-hidden border-2 border-[#141820] bg-[#FEF3C7] px-4 py-3 text-left transition-all hover:bg-[#FDE68A] hover:shadow-[3px_3px_0px_#141820]"
               >
-                {dailyBannerUrl && (
+                {dailyBannerUrl && !dailyBannerFailed && (
                   <img
                     src={dailyBannerUrl}
                     alt=""
                     aria-hidden="true"
                     referrerPolicy="no-referrer"
+                    onError={() => setDailyBannerFailed(true)}
                     className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-25"
                   />
                 )}
                 <div className="relative z-10 flex min-w-0 items-center gap-3.5">
                   <div className="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden border border-[#141820]/30 bg-[#FDE68A] text-[#92400E]">
-                    {dailyEmblemUrl ? (
+                    {dailyEmblemUrl && !dailyEmblemFailed ? (
                       <img
                         src={dailyEmblemUrl}
                         alt="今日神山徽记"
                         referrerPolicy="no-referrer"
+                        onError={() => setDailyEmblemFailed(true)}
                         className="h-full w-full object-contain p-0.5"
                       />
                     ) : (
@@ -931,11 +942,14 @@ export function TitleOverlay({
                         }`}
                       >
                         <div className="flex items-start gap-3">
-                          {loadoutIconUrl && (
+                          {loadoutIconUrl && !failedLoadoutIcons[opt.id] && (
                             <img
                               src={loadoutIconUrl}
                               alt={opt.label}
                               referrerPolicy="no-referrer"
+                              onError={() =>
+                                setFailedLoadoutIcons((prev) => ({ ...prev, [opt.id]: true }))
+                              }
                               className="h-11 w-11 shrink-0 object-contain"
                             />
                           )}

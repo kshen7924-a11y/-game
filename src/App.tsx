@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { GameHUD } from './components/GameHUD';
+import { GameHUD, NearbyFootStepHint } from './components/GameHUD';
 import { IntroStillnessOverlay } from './components/IntroStillnessOverlay';
 import { SummitOverlay } from './components/SummitOverlay';
 import { TitleOverlay } from './components/TitleOverlay';
@@ -41,6 +41,15 @@ import {
   createPhysicsDebugTracker,
   renderPhysicsDebugOverlay,
 } from './game/physicsDebugOverlay';
+import {
+  computeControlHandlesLayout,
+  CONTROL_NODE_LABELS,
+  ControlHandlesLayout,
+  ControlNodeId,
+  LIMB_NODE_ORDER,
+  resolveDirectLimbHit,
+  resolveDirectionalLimbCandidate,
+} from './game/controlHandles';
 import { renderGameFrame } from './game/renderer';
 import {
   ArtPackId,
@@ -887,6 +896,24 @@ export default function App() {
 
   const phaseRef = useRef<GamePhase>('TITLE_MENU');
   const lockedLimbRef = useRef<LimbId | null>(null);
+  const pelvisControlLockedRef = useRef<boolean>(false);
+  const explicitControlNodeRef = useRef<ControlNodeId | null>(null);
+  const preferredPelvisSideRef = useRef<-1 | 1>(1);
+  const lastPelvisTapMsRef = useRef<number>(0);
+  const overlappingControlNodesRef = useRef<ControlNodeId[]>([]);
+  const [overlappingControlNodes, setOverlappingControlNodes] = useState<ControlNodeId[]>([]);
+  const [selectedControlNode, setSelectedControlNode] = useState<ControlNodeId | null>(null);
+  const [overlapSelectorPulseSeq, setOverlapSelectorPulseSeq] = useState<number>(0);
+  const [nearbyFootStepHint, setNearbyFootStepHint] = useState<NearbyFootStepHint | null>(null);
+  const footStepHintTimerRef = useRef<number | null>(null);
+  const pendingLimbDisambigRef = useRef<{
+    pointerId: number;
+    isTouch: boolean;
+    startWorldPos: Vec2;
+    candidates: LimbId[];
+    primaryCandidate: LimbId;
+    layout: ControlHandlesLayout;
+  } | null>(null);
   const hoverRef = useRef<HoverInfo | null>(null);
   const tutorialRef = useRef<TutorialState>({
     active: false,
@@ -1023,11 +1050,11 @@ export default function App() {
   const [climbAssessment, setClimbAssessment] = useState<ClimbAssessment | null>(null);
   const [, setHudTick] = useState(0);
 
-  // Development-mode transparent physics debug overlay state (completely disabled in production)
+  // Development-mode transparent physics debug overlay state (off by default, toggle via F3 in DEV)
   const debugCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const physicsDebugTrackerRef = useRef(createPhysicsDebugTracker());
-  const [showPhysicsDebug, setShowPhysicsDebug] = useState<boolean>(() => import.meta.env.DEV);
-  const showPhysicsDebugRef = useRef<boolean>(import.meta.env.DEV);
+  const [showPhysicsDebug, setShowPhysicsDebug] = useState<boolean>(false);
+  const showPhysicsDebugRef = useRef<boolean>(false);
 
   useEffect(() => {
     showPhysicsDebugRef.current = showPhysicsDebug;
@@ -1051,13 +1078,13 @@ export default function App() {
 
   useEffect(() => {
     selectedSkinRef.current = selectedSkin;
-    preloadCharacterArtPack(selectedSkin);
+    preloadCharacterArtPack(selectedSkin, climberGender);
     try {
       window.localStorage.setItem(SKIN_STORAGE_KEY, selectedSkin);
     } catch {
       // Ignore storage error
     }
-  }, [selectedSkin]);
+  }, [selectedSkin, climberGender]);
 
   useEffect(() => {
     try {
@@ -1431,6 +1458,18 @@ export default function App() {
       particlesRef.current = [];
       const initialLimb: LimbId | null = null;
       lockedLimbRef.current = initialLimb;
+      pelvisControlLockedRef.current = false;
+      explicitControlNodeRef.current = null;
+      pendingLimbDisambigRef.current = null;
+      lastPelvisTapMsRef.current = 0;
+      overlappingControlNodesRef.current = [];
+      setOverlappingControlNodes([]);
+      setSelectedControlNode(null);
+      if (footStepHintTimerRef.current) {
+        window.clearTimeout(footStepHintTimerRef.current);
+        footStepHintTimerRef.current = null;
+      }
+      setNearbyFootStepHint(null);
       hoverRef.current = null;
       dynoChargeRef.current = null;
       activeLimbDragRef.current = null;
@@ -1718,11 +1757,82 @@ export default function App() {
 
   const handleSelectLimb = useCallback((limb: LimbId | null) => {
     lockedLimbRef.current = limb;
+    if (limb !== null) {
+      pelvisControlLockedRef.current = false;
+    }
+    setSelectedControlNode(limb ?? (pelvisControlLockedRef.current ? 'pelvis' : null));
     reachableIdsRef.current = getReachableHoldIds(
       climberRef.current,
       worldRef.current.holds,
       limb
     );
+  }, []);
+
+  const handleRecenterPelvis = useCallback(() => {
+    const climber = climberRef.current;
+    if (phaseRef.current !== 'PLAYING' || climber.isFalling || climber.dynoFlight) return;
+    climber.pelvisOffset = { x: 0, y: 0 };
+    climber.leanBias = 0;
+    manualPelvisTimerRef.current = 0;
+    pelvisControlLockedRef.current = false;
+    setSelectedControlNode(lockedLimbRef.current);
+    soundEngine.playLimbTick();
+    triggerHapticPreset('tick');
+    reachableIdsRef.current = getReachableHoldIds(
+      climber,
+      worldRef.current.holds,
+      lockedLimbRef.current
+    );
+    showBanner('重心已回中（恢复智能调节）', 1100);
+    setHudTick((t) => t + 1);
+  }, [showBanner]);
+
+  const handleSelectControlNode = useCallback(
+    (node: ControlNodeId) => {
+      if (phaseRef.current !== 'PLAYING' || isReadingRouteRef.current) return;
+      const climber = climberRef.current;
+      if (climber.isFalling || climber.dynoFlight) return;
+      soundEngine.playLimbTick();
+      // Distinct crisp micro-haptic confirms optional precision ControlNode button selection
+      triggerHapticPreset('controlButton');
+      setOverlapSelectorPulseSeq((s) => s + 1);
+      if (node === 'pelvis') {
+        const nextLocked = !pelvisControlLockedRef.current;
+        pelvisControlLockedRef.current = nextLocked;
+        explicitControlNodeRef.current = nextLocked ? 'pelvis' : null;
+        lockedLimbRef.current = null;
+        reachableIdsRef.current = new Set();
+        setSelectedControlNode(nextLocked ? 'pelvis' : null);
+        return;
+      }
+      if (lockedLimbRef.current === node && explicitControlNodeRef.current === node) {
+        pelvisControlLockedRef.current = false;
+        explicitControlNodeRef.current = null;
+        handleSelectLimb(null);
+      } else {
+        pelvisControlLockedRef.current = false;
+        explicitControlNodeRef.current = node;
+        handleSelectLimb(node);
+      }
+    },
+    [handleSelectLimb]
+  );
+
+  const clearNearbyFootStepHint = useCallback(() => {
+    if (footStepHintTimerRef.current) {
+      window.clearTimeout(footStepHintTimerRef.current);
+      footStepHintTimerRef.current = null;
+    }
+    setNearbyFootStepHint(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (footStepHintTimerRef.current) {
+        window.clearTimeout(footStepHintTimerRef.current);
+        footStepHintTimerRef.current = null;
+      }
+    };
   }, []);
 
   const handleReleaseLimb = useCallback(
@@ -1742,9 +1852,11 @@ export default function App() {
         return;
       }
 
+      const releasedFromHoldId = limb.holdId;
       limb.holdId = null;
       limb.isDragging = false;
       limb.reachT = 1;
+      explicitControlNodeRef.current = null;
       // Vertical velocity delta absorbed by overdamped physics solver (zero release spike)
       climber.torsoVel.y = Math.min(POINTER_RELEASE_MAX_TORSO_VY, Math.max(0, climber.torsoVel.y));
       climber.torsoVel.x = Math.max(-32, Math.min(32, climber.torsoVel.x + (limb.isLeft ? 4 : -4)));
@@ -1757,10 +1869,62 @@ export default function App() {
       );
       stallTimerRef.current = 0;
       advanceAdvancedTutorial('release');
+
+      // When releasing a foot and leaving exactly 1 supporting foot, run an ultra-short-range scan
+      // for a nearby suitable foothold and surface a gentle HUD breathing-light prompt.
+      const remainingFeet = otherAnchored.filter((id) => !climber.limbs[id].isHand);
+      if (!limb.isHand && remainingFeet.length === 1) {
+        const NEARBY_FOOT_HOLD_SCAN_RADIUS = 56;
+        const otherFootHoldId = climber.limbs[remainingFeet[0]].holdId;
+        let bestHold: Hold | null = null;
+        let bestScore = Infinity;
+
+        for (const h of worldRef.current.holds) {
+          if (h.broken) continue;
+          if (h.id === releasedFromHoldId || h.id === otherFootHoldId) continue;
+          const d = dist(h, limb.pos);
+          if (d > NEARBY_FOOT_HOLD_SCAN_RADIUS) continue;
+          if (!evaluateHoldGrab(climber, limbId, h).ok) continue;
+
+          // Prefer closer holds with a slight preference for sturdy footholds
+          const qualityAdjust =
+            h.type === 'ledge' || h.type === 'jug' || h.type === 'spring'
+              ? -8
+              : h.type === 'fragile' || h.type === 'ice'
+                ? 10
+                : 0;
+          const score = d + qualityAdjust;
+          if (score < bestScore) {
+            bestScore = score;
+            bestHold = h;
+          }
+        }
+
+        if (bestHold) {
+          if (footStepHintTimerRef.current) {
+            window.clearTimeout(footStepHintTimerRef.current);
+          }
+          setNearbyFootStepHint({
+            limbId,
+            limbLabel: limb.label,
+            holdId: bestHold.id,
+            holdLabel: HOLD_LABELS[bestHold.type],
+          });
+          footStepHintTimerRef.current = window.setTimeout(() => {
+            setNearbyFootStepHint(null);
+            footStepHintTimerRef.current = null;
+          }, 4500);
+        } else {
+          clearNearbyFootStepHint();
+        }
+      } else {
+        clearNearbyFootStepHint();
+      }
+
       showBanner(`${limb.label} 已独立松开`, 1300);
       setHudTick((t) => t + 1);
     },
-    [advanceAdvancedTutorial, showBanner]
+    [advanceAdvancedTutorial, clearNearbyFootStepHint, showBanner]
   );
 
   const handleSetLeanBias = useCallback(
@@ -2020,7 +2184,7 @@ export default function App() {
   const handlePlacePiton = useCallback(() => {
     if (phaseRef.current !== 'PLAYING' || isReadingRouteRef.current || introCutsceneRef.current.active) return;
     const climber = climberRef.current;
-    if (climber.isFalling || climber.pitonsLeft <= 0) return;
+    if (climber.isFalling || climber.dynoFlight || climber.pitonsLeft <= 0) return;
 
     climber.pitonsLeft -= 1;
     const px = climber.torsoPos.x;
@@ -2065,7 +2229,7 @@ export default function App() {
   const handleApplyChalk = useCallback(() => {
     if (phaseRef.current !== 'PLAYING' || isReadingRouteRef.current || introCutsceneRef.current.active) return;
     const climber = climberRef.current;
-    if (climber.isFalling || climber.chalkUses <= 0) return;
+    if (climber.isFalling || climber.dynoFlight || climber.chalkUses <= 0) return;
 
     climber.chalkUses -= 1;
     climber.chalk = 100;
@@ -2137,9 +2301,10 @@ export default function App() {
           .sort((a, b) => a.y - b.y);
 
     const topPair = pool.slice(0, 2).sort((a, b) => a.x - b.x);
-    const botPair = pool.slice(Math.max(0, pool.length - 2)).sort((a, b) => a.x - b.x);
+    const botCandidates = pool.length >= 4 ? pool.slice(pool.length - 2) : pool.slice(Math.max(0, pool.length - 2));
+    const botPair = [...botCandidates].sort((a, b) => a.x - b.x);
     const lh = topPair[0] ?? worldRef.current.holds[0];
-    const rh = topPair[1] ?? topPair[0] ?? worldRef.current.holds[1];
+    const rh = topPair[1] ?? topPair[0] ?? worldRef.current.holds[1] ?? lh;
     const lf = botPair[0] ?? lh;
     const rf = botPair[1] ?? botPair[0] ?? rh;
 
@@ -2147,6 +2312,8 @@ export default function App() {
     fallStartYRef.current = cpY - 40;
     fallStartPosRef.current = { x: cpX, y: cpY - 40 };
     climber.torsoVel = { x: 0, y: 0 };
+    lastSafeTorsoVelYRef.current = 0;
+    ropeCatchTimeRef.current = 0;
     climber.leanBias = 0;
     climber.pelvisOffset = { x: 0, y: 0 };
     climber.hipTwist = 0;
@@ -2167,6 +2334,21 @@ export default function App() {
     incidentCooldownRef.current = 15;
     activeLimbDragRef.current = null;
     activePelvisDragRef.current = null;
+    pendingLimbDisambigRef.current = null;
+    lockedLimbRef.current = null;
+    pelvisControlLockedRef.current = false;
+    explicitControlNodeRef.current = null;
+    lastPelvisTapMsRef.current = 0;
+    overlappingControlNodesRef.current = [];
+    setOverlappingControlNodes([]);
+    setSelectedControlNode(null);
+    clearNearbyFootStepHint();
+    hoverRef.current = null;
+    setHoverInfo(null);
+    peekOffsetYRef.current = 0;
+    peekPointerIdRef.current = null;
+    pointerDownPosRef.current = null;
+    isDraggingPeekRef.current = false;
     heartbeatAccRef.current = 0;
     breathAccRef.current = 1.4;
     dynoFullNotifiedRef.current = false;
@@ -2191,9 +2373,16 @@ export default function App() {
         reachT: 1,
         holdId: targetHold.id,
         strain: 0,
+        jitter: { x: 0, y: 0 },
         isDragging: false,
       };
     });
+
+    reachableIdsRef.current = getReachableHoldIds(climber, worldRef.current.holds, null);
+    cameraRef.current.x = cpX * 0.72;
+    cameraRef.current.y = cpY - 82;
+    cameraRef.current.targetX = cpX * 0.72;
+    cameraRef.current.targetY = cpY - 82;
 
     phaseRef.current = 'PLAYING';
     setPhase('PLAYING');
@@ -2201,7 +2390,7 @@ export default function App() {
     dismissTacticalHint();
     showBanner('已返回最近休息台');
     setHudTick((t) => t + 1);
-  }, [dismissTacticalHint, showBanner]);
+  }, [clearNearbyFootStepHint, dismissTacticalHint, showBanner]);
 
   const handleToggleMute = useCallback(() => {
     const next = !muted;
@@ -2319,6 +2508,13 @@ export default function App() {
     dynoChargeRef.current = null;
     activeLimbDragRef.current = null;
     activePelvisDragRef.current = null;
+    pendingLimbDisambigRef.current = null;
+    pelvisControlLockedRef.current = false;
+    explicitControlNodeRef.current = null;
+    overlappingControlNodesRef.current = [];
+    setOverlappingControlNodes([]);
+    setSelectedControlNode(null);
+    clearNearbyFootStepHint();
     peekPointerIdRef.current = null;
     pointerDownPosRef.current = null;
     setActiveDragReason(null);
@@ -2367,7 +2563,7 @@ export default function App() {
     recordCurrentAttempt('SUMMIT');
     soundEngine.playSummitChord();
     triggerHapticPreset('summit');
-  }, [recordCurrentAttempt, recordSummitSuccess, spawnParticles]);
+  }, [clearNearbyFootStepHint, recordCurrentAttempt, recordSummitSuccess, spawnParticles]);
 
   const handleAdvanceSummitStage = useCallback(() => {
     if (phaseRef.current !== 'SUMMIT') return;
@@ -2414,7 +2610,6 @@ export default function App() {
 
       const limb = climber.limbs[limbId];
       statsRef.current.keyActionAttempts += 1;
-      markRoadbookProgress(hold);
 
       const activeLoadout =
         LOADOUT_OPTIONS.find((l) => l.id === selectedLoadoutRef.current) ?? LOADOUT_OPTIONS[1];
@@ -2579,6 +2774,10 @@ export default function App() {
       limb.targetPos = { x: hold.x, y: hold.y };
       limb.reachT = 0;
       limb.holdId = hold.id;
+      explicitControlNodeRef.current = null;
+      if (!limb.isHand) {
+        clearNearbyFootStepHint();
+      }
       limb.strain = Math.max(0, limb.strain - 0.16);
       const grabbedIds = attemptGrabbedHoldIdsRef.current;
       if (grabbedIds[grabbedIds.length - 1] !== hold.id) {
@@ -2714,6 +2913,7 @@ export default function App() {
     },
     [
       advanceAdvancedTutorial,
+      clearNearbyFootStepHint,
       dismissTacticalHint,
       launchValidatedDyno,
       markRoadbookProgress,
@@ -2784,7 +2984,7 @@ export default function App() {
     [attemptGrabHold, handleSelectLimb, showBanner]
   );
 
-  // Unified Direct Limb Drag + Multi-Touch Isolated + Anti-Occlusion Mobile Pointer Handlers
+  // Unified Direct Limb Drag + Overlap Fan-Out / Disambiguation + Aligned Pelvis Evasion Pointer Handlers
   const handlePointerDown = useCallback(
     (e: React.PointerEvent<HTMLCanvasElement>) => {
       soundEngine.init();
@@ -2796,6 +2996,7 @@ export default function App() {
       if (
         activeLimbDragRef.current?.pointerId === e.pointerId ||
         activePelvisDragRef.current?.pointerId === e.pointerId ||
+        pendingLimbDisambigRef.current?.pointerId === e.pointerId ||
         peekPointerIdRef.current === e.pointerId
       ) {
         return;
@@ -2804,79 +3005,163 @@ export default function App() {
       const isTouch = e.pointerType === 'touch';
       const worldPos = screenToWorld(e.clientX, e.clientY);
 
+      const startLimbDrag = (hitLimb: LimbId) => {
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore capture errors on synthetic events
+        }
+        const limb = climber.limbs[hitLimb];
+        limb.isDragging = true;
+        activeLimbDragRef.current = {
+          limbId: hitLimb,
+          pointerId: e.pointerId,
+          isTouch,
+          originHoldId: limb.holdId,
+          startWorldPos: worldPos,
+          targetPos: { x: limb.pos.x, y: limb.pos.y },
+          aimWorldPos: worldPos,
+          snappedHold: null,
+          canGrab: false,
+          failReason: null,
+          hasMovedOut: false,
+        };
+        handleSelectLimb(hitLimb);
+        soundEngine.playLimbTick();
+        triggerHapticPreset('tick');
+      };
+
+      const startPelvisDrag = () => {
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore capture errors on synthetic events
+        }
+        activePelvisDragRef.current = {
+          pointerId: e.pointerId,
+          startWorldPos: worldPos,
+          startOffset: { ...climber.pelvisOffset },
+        };
+        setSelectedControlNode('pelvis');
+        soundEngine.playLimbTick();
+        triggerHapticPreset('tick');
+      };
+
       if (!isReadingRouteRef.current) {
-        // 1. Direct Limb Hitbox (only if no other finger is already dragging a limb)
-        if (!activeLimbDragRef.current) {
-          const limbIds: LimbId[] = ['leftHand', 'rightHand', 'leftFoot', 'rightFoot'];
-          let hitLimb: LimbId | null = null;
-          let minLimbD = isTouch ? 38 : 24;
-          for (const id of limbIds) {
-            const d = dist(worldPos, climber.limbs[id].pos);
-            if (d < minLimbD) {
-              minLimbD = d;
-              hitLimb = id;
+        const handleLayout = computeControlHandlesLayout(
+          climber,
+          overlappingControlNodesRef.current,
+          preferredPelvisSideRef.current
+        );
+        preferredPelvisSideRef.current = handleLayout.pelvis.evadeSide;
+
+        // Keep overlappingControlNodes synced immediately (0-frame lag on pointerDown)
+        const liveOverlapNodes = handleLayout.hasOverlap ? handleLayout.overlappingNodes : [];
+        const prevOverlapNodes = overlappingControlNodesRef.current;
+        if (
+          liveOverlapNodes.length !== prevOverlapNodes.length ||
+          liveOverlapNodes.some((id, idx) => prevOverlapNodes[idx] !== id)
+        ) {
+          overlappingControlNodesRef.current = liveOverlapNodes;
+          setOverlappingControlNodes(liveOverlapNodes);
+        }
+
+        const explicitNode = explicitControlNodeRef.current;
+
+        // 1. Optional Precision Assist Override (only when the player explicitly tapped a button in the bottom bar):
+        // Gives a generous grab radius for that chosen node without ever blocking normal direct dragging.
+        if (explicitNode === 'pelvis' || pelvisControlLockedRef.current) {
+          if (!activePelvisDragRef.current) {
+            const dPelvisHandle = dist(worldPos, handleLayout.pelvis.handle);
+            const dPelvisAnchor = dist(worldPos, handleLayout.pelvis.anchor);
+            if (Math.min(dPelvisHandle, dPelvisAnchor) <= (isTouch ? 42 : 30)) {
+              explicitControlNodeRef.current = null;
+              startPelvisDrag();
+              return;
             }
           }
-
-          if (hitLimb) {
-            try {
-              e.currentTarget.setPointerCapture(e.pointerId);
-            } catch {
-              // Ignore capture errors on synthetic events
-            }
-            const limb = climber.limbs[hitLimb];
-            limb.isDragging = true;
-            activeLimbDragRef.current = {
-              limbId: hitLimb,
-              pointerId: e.pointerId,
-              isTouch,
-              originHoldId: limb.holdId,
-              startWorldPos: worldPos,
-              targetPos: { x: limb.pos.x, y: limb.pos.y },
-              aimWorldPos: worldPos,
-              snappedHold: null,
-              canGrab: false,
-              failReason: null,
-              hasMovedOut: false,
-            };
-            handleSelectLimb(hitLimb);
-            soundEngine.playLimbTick();
-            triggerHapticPreset('tick');
+        } else if (explicitNode !== null && !activeLimbDragRef.current && !pendingLimbDisambigRef.current) {
+          const explicitLimbNode = handleLayout.limbs[explicitNode];
+          const dExplicit = Math.min(
+            dist(worldPos, explicitLimbNode.handle),
+            dist(worldPos, explicitLimbNode.anchor)
+          );
+          if (dExplicit <= (isTouch ? 34 : 24)) {
+            explicitControlNodeRef.current = null;
+            startLimbDrag(explicitNode);
             return;
           }
         }
 
-        // 2. Pelvis / Center-of-Gravity Control Hitbox (supports concurrent multi-touch with a limb drag)
-        if (!activePelvisDragRef.current) {
-          const pelvisCenter: Vec2 = { x: climber.torsoPos.x, y: climber.torsoPos.y + 10 };
-          const pelvisRadius = isTouch ? 34 : 22;
-          if (dist(worldPos, pelvisCenter) <= pelvisRadius) {
-            try {
-              e.currentTarget.setPointerCapture(e.pointerId);
-            } catch {
-              // Ignore capture errors on synthetic events
+        // 2. Direct On-Character Limb Hitbox (ALWAYS active, even when limbs overlap!):
+        // Smart overlap filter: if multiple limbs overlap and some are dangling (holdId === null) while
+        // others are gripping (holdId !== null), strictly force-select the dangling limb(s).
+        if (!activeLimbDragRef.current && !pendingLimbDisambigRef.current) {
+          const matched: { id: LimbId; effD: number; dHandle: number }[] = [];
+          for (const id of LIMB_NODE_ORDER) {
+            const node = handleLayout.limbs[id];
+            const dHandle = dist(worldPos, node.handle);
+            const dAnchor = dist(worldPos, node.anchor);
+            const effD = Math.min(dHandle, dAnchor + 4);
+            const hitRadius = node.overlapped ? (isTouch ? 26 : 19) : isTouch ? 27 : 19;
+            if (effD < hitRadius) {
+              matched.push({ id, effD, dHandle });
             }
-            activePelvisDragRef.current = {
-              pointerId: e.pointerId,
-              startWorldPos: worldPos,
-              startOffset: { ...climber.pelvisOffset },
-            };
-            soundEngine.playLimbTick();
-            triggerHapticPreset('tick');
+          }
+
+          if (matched.length > 0) {
+            const explicitLimb =
+              explicitNode && explicitNode !== 'pelvis' ? explicitNode : null;
+            let candidates = matched;
+            if (matched.length > 1 && explicitLimb === null) {
+              const danglingMatched = matched.filter(
+                (m) => climber.limbs[m.id].holdId === null
+              );
+              const grippedMatched = matched.filter(
+                (m) => climber.limbs[m.id].holdId !== null
+              );
+              if (danglingMatched.length > 0 && grippedMatched.length > 0) {
+                candidates = danglingMatched;
+              }
+            }
+            const chosenLimb = resolveDirectLimbHit(climber, candidates, handleLayout, {
+              explicitSelectedLimb: explicitLimb,
+              lockedLimb: lockedLimbRef.current,
+            });
+            if (chosenLimb) {
+              explicitControlNodeRef.current = null;
+              startLimbDrag(chosenLimb);
+              return;
+            }
+          }
+        }
+
+        // 3. Direct Pelvis / Center-of-Gravity Drag Hitbox (ALWAYS active on the rendered/evaded waist reticle)
+        if (!activePelvisDragRef.current) {
+          const pelvisRadius = isTouch ? 24 : 18;
+          if (dist(worldPos, handleLayout.pelvis.handle) <= pelvisRadius) {
+            explicitControlNodeRef.current = null;
+            startPelvisDrag();
             return;
           }
         }
       }
 
-      // If another pointer is actively manipulating a limb, pelvis, or peek view, ignore extraneous secondary background touch
+      // If another pointer is actively manipulating a limb, pelvis, disambiguation, or peek view, ignore extraneous secondary touch
       if (
         activeLimbDragRef.current !== null ||
         activePelvisDragRef.current !== null ||
+        pendingLimbDisambigRef.current !== null ||
         peekPointerIdRef.current !== null
       ) {
         return;
       }
 
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore capture errors on synthetic events
+      }
       peekPointerIdRef.current = e.pointerId;
       pointerDownPosRef.current = { x: e.clientX, y: e.clientY };
       isDraggingPeekRef.current = false;
@@ -2908,6 +3193,7 @@ export default function App() {
           climber.limbs[id].isDragging = false;
         });
         activePelvisDragRef.current = null;
+        pendingLimbDisambigRef.current = null;
         dynoChargeRef.current = null;
         hoverRef.current = null;
 
@@ -2979,6 +3265,40 @@ export default function App() {
         });
         climber.pelvisOffset = nextOffset;
         climber.leanBias = nextOffset.x < -8 ? -1 : nextOffset.x > 8 ? 1 : 0;
+
+        // Visual offset-scale, dynamic directional tilt & high-amplitude edge blur for tactile weight shift
+        const normX = Math.max(-1, Math.min(1, dx / 28));
+        const normY = Math.max(-1, Math.min(1, dy / 24));
+        const dragMag = Math.hypot(dx, dy);
+        const offsetRatio = Math.hypot(nextOffset.x / 26, nextOffset.y / 22);
+        const effectiveIntensity = Math.min(1, Math.max(dragMag / 30, offsetRatio * 0.85));
+
+        const stretchY = -normY * 0.068;
+        const lateralFlex = Math.abs(normX) * 0.048;
+        const visualScaleX = Math.max(0.92, Math.min(1.09, 1 + lateralFlex - stretchY * 0.72));
+        const visualScaleY = Math.max(0.92, Math.min(1.09, 1 + stretchY - lateralFlex * 0.52));
+        const visualTilt = Math.max(
+          -0.28,
+          Math.min(0.28, normX * 0.25 + normX * Math.abs(normY) * 0.04)
+        );
+        const edgeBlur =
+          effectiveIntensity > 0.42 ? Math.min(1, (effectiveIntensity - 0.42) / 0.58) : 0;
+
+        pelvisDrag.dragDelta = { x: dx, y: dy };
+        pelvisDrag.dragIntensity = effectiveIntensity;
+        pelvisDrag.visualOffset = { x: normX * 4.6, y: normY * 3.4 };
+        pelvisDrag.visualTilt = visualTilt;
+        pelvisDrag.visualScaleX = visualScaleX;
+        pelvisDrag.visualScaleY = visualScaleY;
+        pelvisDrag.edgeBlur = edgeBlur;
+
+        // Gently guide live leanAngle along drag direction for immediate physical feedback
+        const targetDragLean = Math.max(
+          -0.52,
+          Math.min(0.52, (nextOffset.x / 26) * 0.34 + normX * 0.14)
+        );
+        climber.leanAngle += (targetDragLean - climber.leanAngle) * 0.35;
+
         manualPelvisTimerRef.current = 3.2;
         stallTimerRef.current = 0;
         reachableIdsRef.current = getReachableHoldIds(
@@ -2988,6 +3308,48 @@ export default function App() {
         );
         enforcePointerImpulseThreshold();
         return;
+      }
+
+      // Pending ambiguous overlap disambiguation: resolve limb on first 7-9px drag by direction + reachable holds
+      const pendingDisambig = pendingLimbDisambigRef.current;
+      if (
+        phaseRef.current === 'PLAYING' &&
+        pendingDisambig &&
+        pendingDisambig.pointerId === e.pointerId
+      ) {
+        const curWorldPos = screenToWorld(e.clientX, e.clientY);
+        const moveD = dist(curWorldPos, pendingDisambig.startWorldPos);
+        if (moveD < (isTouch ? 9 : 7)) {
+          return;
+        }
+        const chosenLimb = resolveDirectionalLimbCandidate(
+          climber,
+          worldRef.current.holds,
+          pendingDisambig.candidates,
+          pendingDisambig.startWorldPos,
+          curWorldPos,
+          pendingDisambig.layout,
+          lockedLimbRef.current
+        );
+        pendingLimbDisambigRef.current = null;
+        const chosenState = climber.limbs[chosenLimb];
+        chosenState.isDragging = true;
+        activeLimbDragRef.current = {
+          limbId: chosenLimb,
+          pointerId: e.pointerId,
+          isTouch: pendingDisambig.isTouch,
+          originHoldId: chosenState.holdId,
+          startWorldPos: pendingDisambig.startWorldPos,
+          targetPos: { x: chosenState.pos.x, y: chosenState.pos.y },
+          aimWorldPos: curWorldPos,
+          snappedHold: null,
+          canGrab: false,
+          failReason: null,
+          hasMovedOut: false,
+        };
+        handleSelectLimb(chosenLimb);
+        soundEngine.playLimbTick();
+        triggerHapticPreset('tick');
       }
 
       // Active direct limb drag handling (with touch fingertip anti-occlusion aim lift)
@@ -3189,7 +3551,7 @@ export default function App() {
       }
       enforcePointerImpulseThreshold();
     },
-    [findHoldHover, screenToWorld, showBanner]
+    [findHoldHover, handleSelectLimb, screenToWorld, showBanner]
   );
 
   const handlePointerUp = useCallback(
@@ -3203,29 +3565,45 @@ export default function App() {
         // Ignore capture release errors
       }
 
-      // Finish active pelvis drag (quick tap without dragging restores smart centered CoM)
+      // Finish pending overlap disambiguation tap: cycle selection through overlapping limbs (never triggers accidental release)
+      const pendingDisambig = pendingLimbDisambigRef.current;
+      if (pendingDisambig && pendingDisambig.pointerId === e.pointerId) {
+        pendingLimbDisambigRef.current = null;
+        lastLimbTapRef.current = null;
+        const cands = pendingDisambig.candidates;
+        const curIdx = lockedLimbRef.current ? cands.indexOf(lockedLimbRef.current) : -1;
+        const nextLimb = curIdx >= 0 ? cands[(curIdx + 1) % cands.length] : cands[0];
+        handleSelectLimb(nextLimb);
+        soundEngine.playLimbTick();
+        triggerHapticPreset('tick');
+        showBanner(`已选中：${CONTROL_NODE_LABELS[nextLimb]} · 点岩点或直接拖动`, 1100);
+        return;
+      }
+
+      // Finish active pelvis drag (double-tap without dragging restores smart centered CoM; single tap won't accidentally reset)
       const pelvisDrag = activePelvisDragRef.current;
       if (pelvisDrag && pelvisDrag.pointerId === e.pointerId) {
         activePelvisDragRef.current = null;
+        pelvisControlLockedRef.current = false;
+        setSelectedControlNode(lockedLimbRef.current);
         if (pelvisDrag.hasMoved) {
+          lastPelvisTapMsRef.current = 0;
           manualPelvisTimerRef.current = 3.2;
           stallTimerRef.current = 0;
           advanceAdvancedTutorial('pelvis');
-        } else if (
-          Math.abs(climber.pelvisOffset.x) > 3 ||
-          Math.abs(climber.pelvisOffset.y) > 3
-        ) {
-          climber.pelvisOffset = { x: 0, y: 0 };
-          climber.leanBias = 0;
-          manualPelvisTimerRef.current = 0;
-          soundEngine.playLimbTick();
-          triggerHapticPreset('tick');
-          reachableIdsRef.current = getReachableHoldIds(
-            climber,
-            worldRef.current.holds,
-            lockedLimbRef.current
-          );
-          showBanner('重心已回中（恢复智能调节）', 1100);
+        } else {
+          const nowMs = performance.now();
+          const hasShift =
+            Math.abs(climber.pelvisOffset.x) > 3 || Math.abs(climber.pelvisOffset.y) > 3;
+          if (hasShift && nowMs - lastPelvisTapMsRef.current <= 380) {
+            lastPelvisTapMsRef.current = 0;
+            handleRecenterPelvis();
+            return;
+          }
+          lastPelvisTapMsRef.current = nowMs;
+          if (hasShift) {
+            showBanner('双击重心环可一键回中', 950);
+          }
         }
         setHudTick((t) => t + 1);
         return;
@@ -3386,6 +3764,7 @@ export default function App() {
       attemptGrabHold,
       executeGrabOnHover,
       findHoldHover,
+      handleRecenterPelvis,
       handleReleaseLimb,
       handleSelectLimb,
       screenToWorld,
@@ -3395,9 +3774,15 @@ export default function App() {
   );
 
   const handlePointerCancel = useCallback((e: React.PointerEvent<HTMLCanvasElement>) => {
+    const pendingDisambig = pendingLimbDisambigRef.current;
+    if (pendingDisambig && pendingDisambig.pointerId === e.pointerId) {
+      pendingLimbDisambigRef.current = null;
+    }
     const pelvisDrag = activePelvisDragRef.current;
     if (pelvisDrag && pelvisDrag.pointerId === e.pointerId) {
       activePelvisDragRef.current = null;
+      pelvisControlLockedRef.current = false;
+      setSelectedControlNode(lockedLimbRef.current);
     }
     const drag = activeLimbDragRef.current;
     if (drag && drag.pointerId === e.pointerId) {
@@ -3486,10 +3871,13 @@ export default function App() {
       const curPhase = phaseRef.current;
       const mountainHeight = world.mountainHeight;
 
-      const altM = Math.max(
-        0,
-        Math.min(world.route.heightM, -climber.torsoPos.y / PIXELS_PER_METER)
-      );
+      const altM =
+        curPhase === 'TITLE_MENU'
+          ? 0
+          : Math.max(
+              0,
+              Math.min(world.route.heightM, -climber.torsoPos.y / PIXELS_PER_METER)
+            );
       const altRatio = altM / world.route.heightM;
       const weather = getWeatherAtAltitude(world, altRatio, timeSec);
       weatherRef.current = weather;
@@ -3881,7 +4269,6 @@ export default function App() {
           // 3-second "岩间静谧" pre-climb intro: hold cliff establishing view, then pan cleanly to climber
           const intro = introCutsceneRef.current;
           intro.elapsedSec += dt;
-          setIntroElapsed(intro.elapsedSec);
           const responsiveZoom = Math.min(1.04, Math.max(0.68, width / 440));
           const panStart = 0.85;
           const panRaw = Math.max(
@@ -4269,20 +4656,7 @@ export default function App() {
                 if (dynoGrabbedIds[dynoGrabbedIds.length - 1] !== landedHold.id) {
                   dynoGrabbedIds.push(landedHold.id);
                 }
-                const dynoPinIdx = betaPinsRef.current.indexOf(
-                  landedHold.id,
-                  betaCursorRef.current
-                );
-                if (dynoPinIdx >= 0) {
-                  statsRef.current.betaPinsFollowed += 1;
-                  statsRef.current.roadbookFlowHits += 1;
-                  roadbookFlowTimerRef.current = 6.5;
-                  const nextCursor = Math.min(betaPinsRef.current.length, dynoPinIdx + 1);
-                  betaCursorRef.current = nextCursor;
-                  setBetaCursor(nextCursor);
-                } else if (landedHold.isDecoy) {
-                  roadbookFlowTimerRef.current = 0;
-                }
+                markRoadbookProgress(landedHold);
 
                 // Ensure trailing foot catches a nearby reachable hold if over-stretched limbs detached during leap
                 const anchoredAfter = (['leftHand', 'rightHand', 'leftFoot', 'rightFoot'] as LimbId[]).filter(
@@ -4320,7 +4694,7 @@ export default function App() {
                 }
 
                 showBanner(
-                  landedHold.type === 'swing' ? '摆荡跃抓扣住 · 回耐 +5' : '跃抓扣住',
+                  landedHold.type === 'swing' ? '摆荡跃抓扣住 · 回耐 +6' : '跃抓扣住',
                   1100
                 );
                 const summitLedge = world.ledges.find((l) => l.isSummit);
@@ -4799,6 +5173,8 @@ export default function App() {
                       lh.startPos = { x: handPair[0].x, y: handPair[0].y };
                       lh.targetPos = { x: handPair[0].x, y: handPair[0].y };
                       lh.reachT = 1;
+                      lh.strain = 0;
+                      lh.jitter = { x: 0, y: 0 };
 
                       const rh = climber.limbs.rightHand;
                       rh.holdId = handPair[1].id;
@@ -4806,7 +5182,21 @@ export default function App() {
                       rh.startPos = { x: handPair[1].x, y: handPair[1].y };
                       rh.targetPos = { x: handPair[1].x, y: handPair[1].y };
                       rh.reachT = 1;
+                      rh.strain = 0;
+                      rh.jitter = { x: 0, y: 0 };
+
+                      climber.limbs.leftFoot.strain = 0;
+                      climber.limbs.rightFoot.strain = 0;
+                      climber.pelvisOffset = { x: 0, y: 0 };
+                      climber.leanBias = 0;
+                      climber.flowCombo = 0;
+                      flowComboRef.current = 0;
                     }
+                    reachableIdsRef.current = getReachableHoldIds(
+                      climber,
+                      world.holds,
+                      lockedLimbRef.current
+                    );
                     showBanner('保护绳已稳住摆荡！快把双脚踩上岩点', 2000);
                   }
                   break;
@@ -4997,6 +5387,35 @@ export default function App() {
         (p) => !p.isRusty && p.integrity > 0 && dist(p, climber.torsoPos) <= 74
       );
 
+      const frameControlHandles =
+        curPhase === 'PLAYING' &&
+        !climber.isFalling &&
+        !climber.dynoFlight &&
+        !isReadingRouteRef.current
+          ? computeControlHandlesLayout(
+              climber,
+              overlappingControlNodesRef.current,
+              preferredPelvisSideRef.current
+            )
+          : null;
+      if (frameControlHandles) {
+        preferredPelvisSideRef.current = frameControlHandles.pelvis.evadeSide;
+        const nextOverlap = frameControlHandles.hasOverlap
+          ? frameControlHandles.overlappingNodes
+          : [];
+        const prevOverlap = overlappingControlNodesRef.current;
+        if (
+          nextOverlap.length !== prevOverlap.length ||
+          nextOverlap.some((id, idx) => prevOverlap[idx] !== id)
+        ) {
+          overlappingControlNodesRef.current = nextOverlap;
+          setOverlappingControlNodes(nextOverlap);
+        }
+      } else if (overlappingControlNodesRef.current.length > 0) {
+        overlappingControlNodesRef.current = [];
+        setOverlappingControlNodes([]);
+      }
+
       ctx.save();
       ctx.scale(dpr, dpr);
       renderGameFrame({
@@ -5037,6 +5456,8 @@ export default function App() {
           tutorialRef.current.active &&
           tutorialRef.current.variant === 'advanced' &&
           tutorialRef.current.step === 1,
+        pelvisControlLocked: pelvisControlLockedRef.current,
+        controlHandles: frameControlHandles,
         isFreeSolo: selectedLoadoutRef.current === 'free-solo',
       });
       ctx.restore();
@@ -5080,9 +5501,13 @@ export default function App() {
       }
 
       hudSyncAcc += dt;
-      const hudSyncInterval = curPhase === 'SUMMIT' ? 0.033 : 0.07;
+      const hudSyncInterval =
+        curPhase === 'SUMMIT' || introCutsceneRef.current.active ? 0.033 : 0.07;
       if (hudSyncAcc >= hudSyncInterval) {
         hudSyncAcc = 0;
+        if (introCutsceneRef.current.active) {
+          setIntroElapsed(introCutsceneRef.current.elapsedSec);
+        }
         if (curPhase === 'SUMMIT') {
           setSummitProgress(summitProgressRef.current);
           setSummitZoomSpeed(summitZoomSpeedRef.current);
@@ -5098,7 +5523,15 @@ export default function App() {
       cancelAnimationFrame(rafId);
       window.removeEventListener('resize', handleResize);
     };
-  }, [completeIntroCutscene, recordCurrentAttempt, showBanner, showTacticalHint, spawnParticles, triggerSummit]);
+  }, [
+    completeIntroCutscene,
+    markRoadbookProgress,
+    recordCurrentAttempt,
+    showBanner,
+    showTacticalHint,
+    spawnParticles,
+    triggerSummit,
+  ]);
 
   // PC Keyboard Shortcuts for fast commercial play
   useEffect(() => {
@@ -5118,20 +5551,25 @@ export default function App() {
         return;
       }
 
-      if (key === ' ' || (key === 'enter' && isReadingRouteRef.current)) {
+      if (
+        key === ' ' ||
+        (isReadingRouteRef.current && (key === 'enter' || key === 'escape'))
+      ) {
         if (isRouteBookSupported(worldRef.current.route)) {
           e.preventDefault();
           handleToggleRouteRead();
         }
-      } else if (isReadingRouteRef.current && (key === 'w' || key === 'arrowup')) {
-        e.preventDefault();
-        handleJumpReadCamera('up');
-      } else if (isReadingRouteRef.current && (key === 's' || key === 'arrowdown')) {
-        e.preventDefault();
-        handleJumpReadCamera('down');
-      } else if (isReadingRouteRef.current && (key === 'z' || key === 'backspace')) {
-        e.preventDefault();
-        handleUndoBetaPin();
+      } else if (isReadingRouteRef.current) {
+        if (key === 'w' || key === 'arrowup') {
+          e.preventDefault();
+          handleJumpReadCamera('up');
+        } else if (key === 's' || key === 'arrowdown') {
+          e.preventDefault();
+          handleJumpReadCamera('down');
+        } else if (key === 'z' || key === 'backspace') {
+          e.preventDefault();
+          handleUndoBetaPin();
+        }
       } else if (key === '1' || key === 'q') {
         handleSelectLimb('leftHand');
       } else if (key === '2' || key === 'e') {
@@ -5152,21 +5590,29 @@ export default function App() {
         handleSetLeanBias(-1);
       } else if (key === 'arrowup' || key === 'w') {
         const c = climberRef.current;
-        if (!c.isFalling && !c.dynoFlight && !isReadingRouteRef.current) {
+        if (!c.isFalling && !c.dynoFlight) {
           c.pelvisOffset = clampPelvisOffset({ x: c.pelvisOffset.x, y: c.pelvisOffset.y - 14 });
           manualPelvisTimerRef.current = 3.2;
+          stallTimerRef.current = 0;
+          soundEngine.playLimbTick();
+          advanceAdvancedTutorial('pelvis');
           reachableIdsRef.current = getReachableHoldIds(c, worldRef.current.holds, lockedLimbRef.current);
+          setHudTick((t) => t + 1);
         }
       } else if (key === 's') {
         const c = climberRef.current;
-        if (!c.isFalling && !c.dynoFlight && !isReadingRouteRef.current) {
+        if (!c.isFalling && !c.dynoFlight) {
           c.pelvisOffset = clampPelvisOffset({ x: c.pelvisOffset.x, y: c.pelvisOffset.y + 14 });
           manualPelvisTimerRef.current = 3.2;
+          stallTimerRef.current = 0;
+          soundEngine.playLimbTick();
+          advanceAdvancedTutorial('pelvis');
           reachableIdsRef.current = getReachableHoldIds(c, worldRef.current.holds, lockedLimbRef.current);
+          setHudTick((t) => t + 1);
         }
       } else if (key === 'arrowdown' || key === 'x') {
         const c = climberRef.current;
-        if (!c.isFalling && !c.dynoFlight && !isReadingRouteRef.current) {
+        if (!c.isFalling && !c.dynoFlight) {
           c.pelvisOffset.y = 0;
           handleSetLeanBias(0);
         }
@@ -5200,6 +5646,8 @@ export default function App() {
         climberRef.current.limbs[id].isDragging = false;
       });
       activePelvisDragRef.current = null;
+      pendingLimbDisambigRef.current = null;
+      explicitControlNodeRef.current = null;
       peekPointerIdRef.current = null;
       pointerDownPosRef.current = null;
       isDraggingPeekRef.current = false;
@@ -5212,13 +5660,25 @@ export default function App() {
       }
     };
 
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        onWindowBlur();
+        soundEngine.suspendForBackground();
+      } else {
+        soundEngine.resumeFromBackground();
+      }
+    };
+
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('blur', onWindowBlur);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('blur', onWindowBlur);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [
+    advanceAdvancedTutorial,
     completeIntroCutscene,
     handleApplyChalk,
     handleJumpReadCamera,
@@ -5264,7 +5724,7 @@ export default function App() {
     !climberSnap.dynoFlight &&
     anchoredLimbsList.length >= 3 &&
     anchoredLimbsList.some((id) => !climberSnap.limbs[id].isHand) &&
-    anchoredLimbsList.some((id) => climberSnap.limbs[id].isHand) &&
+    anchoredLimbsList.filter((id) => climberSnap.limbs[id].isHand).length >= 2 &&
     (climberSnap.stamina < 72 ||
       climberSnap.limbs.leftHand.strain > 0.3 ||
       climberSnap.limbs.rightHand.strain > 0.3);
@@ -5374,10 +5834,30 @@ export default function App() {
               staminaRatePerSec={staminaRateRef.current}
               roadbookFlowActive={roadbookFlowTimerRef.current > 0.2}
               onSpringHold={isStandingOnSpringHold(climberRef.current, holdsMapRef.current)}
+              overlappingControlNodes={overlappingControlNodes}
+              selectedControlNode={selectedControlNode}
+              overlapSelectorPulseSeq={overlapSelectorPulseSeq}
+              nearbyFootStepHint={nearbyFootStepHint}
+              onSelectControlNode={handleSelectControlNode}
+              onRecenterPelvis={handleRecenterPelvis}
               onBackToMenu={() => {
+                clearNearbyFootStepHint();
                 if (statsRef.current.movesMade >= 2) {
                   recordCurrentAttempt('ABORTED');
                 }
+                if (bannerTimerRef.current) {
+                  window.clearTimeout(bannerTimerRef.current);
+                  bannerTimerRef.current = null;
+                }
+                if (tutorialAutoHideTimerRef.current) {
+                  window.clearTimeout(tutorialAutoHideTimerRef.current);
+                  tutorialAutoHideTimerRef.current = null;
+                }
+                if (pitchBannerTimerRef.current) {
+                  window.clearTimeout(pitchBannerTimerRef.current);
+                  pitchBannerTimerRef.current = null;
+                }
+                dismissTacticalHint();
                 introCutsceneRef.current.active = false;
                 setIntroElapsed(null);
                 microWindowRef.current = null;
@@ -5388,10 +5868,22 @@ export default function App() {
                 dynoFullNotifiedRef.current = false;
                 activeLimbDragRef.current = null;
                 activePelvisDragRef.current = null;
+                pendingLimbDisambigRef.current = null;
+                lockedLimbRef.current = null;
+                pelvisControlLockedRef.current = false;
+                explicitControlNodeRef.current = null;
+                lastPelvisTapMsRef.current = 0;
+                overlappingControlNodesRef.current = [];
+                setOverlappingControlNodes([]);
+                setSelectedControlNode(null);
+                hoverRef.current = null;
+                setHoverInfo(null);
                 weatherIncidentRef.current = null;
                 manualPelvisTimerRef.current = 0;
                 peekPointerIdRef.current = null;
                 pointerDownPosRef.current = null;
+                isDraggingPeekRef.current = false;
+                climberRef.current.ropeCatch = null;
                 stopHaptic();
                 setActiveDragReason(null);
                 peekOffsetYRef.current = 0;
@@ -5482,6 +5974,20 @@ export default function App() {
           onRestart={() => startRoute(worldRef.current.route)}
           onNextRoute={(next) => startRoute(next)}
           onBackToMenu={() => {
+            if (bannerTimerRef.current) {
+              window.clearTimeout(bannerTimerRef.current);
+              bannerTimerRef.current = null;
+            }
+            if (tutorialAutoHideTimerRef.current) {
+              window.clearTimeout(tutorialAutoHideTimerRef.current);
+              tutorialAutoHideTimerRef.current = null;
+            }
+            if (pitchBannerTimerRef.current) {
+              window.clearTimeout(pitchBannerTimerRef.current);
+              pitchBannerTimerRef.current = null;
+            }
+            clearNearbyFootStepHint();
+            dismissTacticalHint();
             isPlayingTrailRef.current = false;
             trailPlaybackProgressRef.current = null;
             summitProgressRef.current = 0;
@@ -5494,6 +6000,17 @@ export default function App() {
             setSummitZoomSpeed(0);
             setIsPlayingTrail(false);
             setStatusBanner(null);
+            lockedLimbRef.current = null;
+            pelvisControlLockedRef.current = false;
+            explicitControlNodeRef.current = null;
+            pendingLimbDisambigRef.current = null;
+            activeLimbDragRef.current = null;
+            activePelvisDragRef.current = null;
+            hoverRef.current = null;
+            setHoverInfo(null);
+            setActiveDragReason(null);
+            setOverlappingControlNodes([]);
+            setSelectedControlNode(null);
             dynoFullNotifiedRef.current = false;
             stopHaptic();
             phaseRef.current = 'TITLE_MENU';
@@ -5507,21 +6024,6 @@ export default function App() {
           aria-hidden="true"
           className="pointer-events-none fixed inset-0 z-30 h-full w-full"
         />
-      )}
-
-      {import.meta.env.DEV && (phase === 'PLAYING' || phase === 'FALLEN') && (
-        <button
-          type="button"
-          onClick={() => setShowPhysicsDebug((v) => !v)}
-          className={`fixed top-2 right-2.5 z-40 border px-2 py-0.5 font-mono text-[10px] font-semibold tracking-wide backdrop-blur-xs transition-colors ${
-            showPhysicsDebug
-              ? 'border-sky-400/70 bg-slate-950/75 text-sky-300'
-              : 'border-slate-500/50 bg-slate-950/55 text-slate-300 hover:text-white'
-          }`}
-          title="切换开发模式物理调试图层 (F3)"
-        >
-          {showPhysicsDebug ? '物理调试: 开 [F3]' : '物理调试: 关 [F3]'}
-        </button>
       )}
     </main>
   );

@@ -1275,7 +1275,7 @@ export function updateClimberPhysics(
   }
   holdsMap.forEach((h) => {
     if (h.type === 'tremor' && !occupiedHoldIds.has(h.id) && (h.tremorEnergy ?? 0) > 0) {
-      h.tremorEnergy = Math.max(0, (h.tremorEnergy ?? 0) - dt * 0.95);
+      h.tremorEnergy = Math.max(0, (h.tremorEnergy ?? 0) - safeDt * 0.95);
     }
   });
 
@@ -1284,7 +1284,7 @@ export function updateClimberPhysics(
     if (!limb.holdId) {
       limb.load = 0;
       const recoveryRate = isShakingOut && limb.isHand ? 1.15 : 0.45;
-      limb.strain = Math.max(0, limb.strain - dt * recoveryRate);
+      limb.strain = Math.max(0, limb.strain - safeDt * recoveryRate);
       limb.jitter = { x: 0, y: 0 };
       continue;
     }
@@ -1297,8 +1297,8 @@ export function updateClimberPhysics(
 
     if (
       hold.chalked &&
-      ((weather.type === 'rain' && Math.random() < dt * 0.1 * weather.intensity) ||
-        (hold.wet && Math.random() < dt * 0.08))
+      ((weather.type === 'rain' && Math.random() < safeDt * 0.1 * weather.intensity) ||
+        (hold.wet && Math.random() < safeDt * 0.08))
     ) {
       hold.chalked = false;
     }
@@ -1344,7 +1344,7 @@ export function updateClimberPhysics(
     let tremorJitterBonus = 0;
     if (hold.type === 'tremor' && !standingLedge) {
       const rampRate = limb.isHand ? 0.36 : 0.56;
-      const nextEnergy = Math.min(1, (hold.tremorEnergy ?? 0) + dt * rampRate);
+      const nextEnergy = Math.min(1, (hold.tremorEnergy ?? 0) + safeDt * rampRate);
       hold.tremorEnergy = nextEnergy;
       baseLoad *= 1 + nextEnergy * 0.34;
       tremorJitterBonus = 1.4 + nextEnergy * 3.1;
@@ -1411,7 +1411,7 @@ export function updateClimberPhysics(
     if (hold.type === 'fragile' && limb.load > 0.48 && !standingLedge) {
       const decoyCrackBoost = hold.isDecoy ? 1.2 : 1.0;
       const prevCrack = hold.crackProgress;
-      hold.crackProgress += dt * (0.16 + limb.load * 0.14) * decoyCrackBoost;
+      hold.crackProgress += safeDt * (0.16 + limb.load * 0.14) * decoyCrackBoost;
       if (prevCrack < 0.85 && hold.crackProgress >= 0.85 && hold.crackProgress < 1) {
         fragileCrackEvent = { stage: 3, hold };
       } else if (prevCrack < 0.62 && hold.crackProgress >= 0.62 && (!fragileCrackEvent || fragileCrackEvent.stage < 2)) {
@@ -1432,12 +1432,12 @@ export function updateClimberPhysics(
     }
 
     if (limb.load > 0.76 && !standingLedge) {
-      limb.strain = Math.min(1, limb.strain + dt * (limb.load - 0.65) * 0.36);
+      limb.strain = Math.min(1, limb.strain + safeDt * (limb.load - 0.65) * 0.36);
     } else if (hold.type === 'tremor' && (hold.tremorEnergy ?? 0) > 0.42 && !standingLedge) {
-      limb.strain = Math.min(1, limb.strain + dt * ((hold.tremorEnergy ?? 0) - 0.32) * 0.34);
+      limb.strain = Math.min(1, limb.strain + safeDt * ((hold.tremorEnergy ?? 0) - 0.32) * 0.34);
     } else {
       const flowStrainEase = clampedFlow > 0 && !hold.isDecoy ? 1 + clampedFlow * 0.22 : 1;
-      limb.strain = Math.max(0, limb.strain - dt * (isStemming ? 0.52 : 0.35) * flowStrainEase);
+      limb.strain = Math.max(0, limb.strain - safeDt * (isStemming ? 0.52 : 0.35) * flowStrainEase);
     }
 
     const shakeIntensity =
@@ -1467,7 +1467,7 @@ export function updateClimberPhysics(
 
   if (!standingLedge && anchoredHands.length > 0) {
     const wetChalkMult = touchingWetHold ? 1.35 : 1.0;
-    climber.chalk = Math.max(0, climber.chalk - dt * 0.72 * weather.chalkDrainMult * wetChalkMult);
+    climber.chalk = Math.max(0, climber.chalk - safeDt * 0.72 * weather.chalkDrainMult * wetChalkMult);
   }
 
   const staminaBefore = climber.stamina;
@@ -1476,11 +1476,11 @@ export function updateClimberPhysics(
   if (standingLedge) {
     climber.isResting = true;
     const ledgeRegen = 32;
-    climber.stamina = Math.min(climber.maxStamina, climber.stamina + dt * ledgeRegen);
+    climber.stamina = Math.min(climber.maxStamina, climber.stamina + safeDt * ledgeRegen);
     netStaminaRatePerSec = staminaBefore < climber.maxStamina ? ledgeRegen : 0;
-    climber.health = Math.min(100, climber.health + dt * 10);
+    climber.health = Math.min(100, climber.health + safeDt * 10);
     for (const id of limbIds) {
-      climber.limbs[id].strain = Math.max(0, climber.limbs[id].strain - dt * 1.0);
+      climber.limbs[id].strain = Math.max(0, climber.limbs[id].strain - safeDt * 1.0);
     }
   } else {
     climber.isResting = false;
@@ -1492,11 +1492,11 @@ export function updateClimberPhysics(
       const regen =
         ((isStemming ? 4.4 : 3.0) + (isShakingOut ? 2.4 : 0)) *
         (clampedFlow > 0 && !touchingDecoyHold ? 1 + clampedFlow * 0.18 : 1);
-      climber.stamina = Math.min(climber.maxStamina, climber.stamina + dt * regen);
+      climber.stamina = Math.min(climber.maxStamina, climber.stamina + safeDt * regen);
       netStaminaRatePerSec = staminaBefore < climber.maxStamina ? regen : 0;
     } else {
       const netDrain = Math.max(0, totalDrainPerSec - 1.35) * drainMultiplier;
-      climber.stamina = Math.max(0, climber.stamina - netDrain * dt);
+      climber.stamina = Math.max(0, climber.stamina - netDrain * safeDt);
       netStaminaRatePerSec = netDrain > 0.05 && staminaBefore > 0 ? -netDrain : 0;
     }
   }

@@ -7,7 +7,7 @@ import {
   SHOULDER_HALF_W,
   TORSO_HEIGHT,
 } from '../game/ik';
-import { ClimberSkinId, Vec2 } from '../game/types';
+import { ClimberGender, ClimberSkinId, Vec2 } from '../game/types';
 import { AssetRegistry } from './AssetRegistry';
 
 /**
@@ -187,9 +187,16 @@ export const CHARACTER_ART_MANIFEST: Record<string, CharacterArtPackDefinition> 
   },
 };
 
-function resolveMergedCharacterDefinition(packId: string): CharacterArtPackDefinition {
-  const baseDef = CHARACTER_ART_MANIFEST[packId] ?? CHARACTER_ART_MANIFEST['alpine-orange'];
-  const regMap = AssetRegistry.getCharacterLimbMap(packId);
+function resolveMergedCharacterDefinition(
+  packId: string,
+  gender?: ClimberGender
+): CharacterArtPackDefinition {
+  const baseDef = CHARACTER_ART_MANIFEST[packId] ?? {
+    ...CHARACTER_ART_MANIFEST['alpine-orange'],
+    id: packId,
+    label: packId,
+  };
+  const regMap = AssetRegistry.getCharacterLimbMap(packId, gender);
 
   const boneParts: Partial<Record<CharacterBoneSlot, CharacterBoneSpriteSpec>> = {
     ...(baseDef.boneParts ?? {}),
@@ -273,11 +280,14 @@ function resolveMergedCharacterDefinition(packId: string): CharacterArtPackDefin
   };
 }
 
-export function getCharacterArtPackStatus(packId: ClimberSkinId | string): {
+export function getCharacterArtPackStatus(
+  packId: ClimberSkinId | string,
+  gender?: ClimberGender
+): {
   configuredSlots: number;
   hasCustomArt: boolean;
 } {
-  const def = resolveMergedCharacterDefinition(packId);
+  const def = resolveMergedCharacterDefinition(packId, gender);
   const boneCount = Object.values(def.boneParts ?? {}).filter((s) => !!s?.url).length;
   const anchorCount = Object.values(def.anchorParts ?? {}).filter((s) => !!s?.url).length;
   const handCount = Object.values(def.handVariants ?? {}).filter((s) => !!s?.url).length;
@@ -326,10 +336,23 @@ function loadCharacterImage(url: string, onReady: (img: HTMLImageElement) => voi
  * Register or replace an entire CharacterArtPackDefinition at runtime or app boot.
  * Supports expanding character rosters (new skins/characters/collabs) with zero core-code edits.
  */
+function invalidateCharacterPackCache(packId: string): void {
+  const prefix = `${packId}::`;
+  for (const key of Array.from(decodedCache.keys())) {
+    if (key === packId || key.startsWith(prefix)) {
+      decodedCache.delete(key);
+    }
+  }
+  for (const key of Array.from(loadingStarted.values())) {
+    if (key === packId || key.startsWith(prefix)) {
+      loadingStarted.delete(key);
+    }
+  }
+}
+
 export function registerCharacterArtPack(definition: CharacterArtPackDefinition): void {
   CHARACTER_ART_MANIFEST[definition.id] = definition;
-  decodedCache.delete(definition.id);
-  loadingStarted.delete(definition.id);
+  invalidateCharacterPackCache(definition.id);
 }
 
 /**
@@ -362,16 +385,19 @@ export function overrideCharacterArtSlot(
   }
 
   CHARACTER_ART_MANIFEST[packId] = existing;
-  decodedCache.delete(packId);
-  loadingStarted.delete(packId);
+  invalidateCharacterPackCache(packId);
   getDecodedCharacterArtPack(packId);
 }
 
-export function getDecodedCharacterArtPack(packId: ClimberSkinId | string): DecodedCharacterArtPack {
-  const resolvedId = CHARACTER_ART_MANIFEST[packId] ? packId : 'alpine-orange';
-  let pack = decodedCache.get(resolvedId);
+export function getDecodedCharacterArtPack(
+  packId: ClimberSkinId | string,
+  gender?: ClimberGender
+): DecodedCharacterArtPack {
+  const resolvedId = packId || 'alpine-orange';
+  const cacheKey = `${resolvedId}::${gender ?? 'male'}`;
+  let pack = decodedCache.get(cacheKey);
   if (!pack) {
-    const def = resolveMergedCharacterDefinition(resolvedId);
+    const def = resolveMergedCharacterDefinition(resolvedId, gender);
     pack = {
       id: resolvedId,
       definition: def,
@@ -383,11 +409,11 @@ export function getDecodedCharacterArtPack(packId: ClimberSkinId | string): Deco
       readyCount: 0,
       totalConfigured: 0,
     };
-    decodedCache.set(resolvedId, pack);
+    decodedCache.set(cacheKey, pack);
   }
 
-  if (!loadingStarted.has(resolvedId)) {
-    loadingStarted.add(resolvedId);
+  if (!loadingStarted.has(cacheKey)) {
+    loadingStarted.add(cacheKey);
     const target = pack;
     const def = target.definition;
 
@@ -477,8 +503,11 @@ export function getDecodedCharacterArtPack(packId: ClimberSkinId | string): Deco
   return pack;
 }
 
-export function preloadCharacterArtPack(packId: ClimberSkinId | string): DecodedCharacterArtPack {
-  return getDecodedCharacterArtPack(packId);
+export function preloadCharacterArtPack(
+  packId: ClimberSkinId | string,
+  gender?: ClimberGender
+): DecodedCharacterArtPack {
+  return getDecodedCharacterArtPack(packId, gender);
 }
 
 /**

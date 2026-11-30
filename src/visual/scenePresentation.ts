@@ -560,13 +560,14 @@ export function drawArtPackWorldScene(
   ctx.save();
   ctx.globalAlpha = sceneAlpha;
 
-  const wallMaxTopY = routeTheme
+  const useProceduralSummitVista = Boolean(routeTheme && !(pack.hasCustomSummitNear && summitPlate));
+  const wallMaxTopY = useProceduralSummitVista
     ? summitPeakTopY + 125
     : summitPlateTopY + plateWorldH * (pack.urls.metrics.summitStandingRatioY + 0.06);
   const wallMaxBottomY = Math.max(startPlateBottomY + 260, viewBottomY + 140);
 
-  // A. Route-bespoke romantic near-summit sky & sculptural summit crest (replaces generic 2-plate summit!)
-  if (routeTheme && viewTopY <= summitPeakTopY + 320) {
+  // A. Route-bespoke near-summit vista (automatically yields to custom bitmap plate when routeOverrides.walls.summitNear is set)
+  if (useProceduralSummitVista && routeTheme && viewTopY <= summitPeakTopY + 320) {
     drawRouteNearSummitVista(ctx, layout, viewLeftX, viewRightX, viewTopY, routeTheme, timeSec);
   } else {
     const skyFillBottomY =
@@ -643,7 +644,7 @@ export function drawArtPackWorldScene(
     }
 
     // Soft feathered rock seam right where the climbing wall joins the bespoke summit sculpture
-    if (routeTheme && viewTopY <= wallMaxTopY + 180) {
+    if (useProceduralSummitVista && routeTheme && viewTopY <= wallMaxTopY + 180) {
       const seamGrad = ctx.createLinearGradient(0, wallMaxTopY, 0, wallMaxTopY + 135);
       seamGrad.addColorStop(0, routeTheme.summitRockMid);
       seamGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
@@ -742,8 +743,8 @@ export function drawArtPackWorldScene(
     ctx.restore();
   }
 
-  // D. Legacy near-summit bitmap plate (only if no routeTheme is present)
-  if (!routeTheme && summitPlate && viewTopY <= summitPlateBottomY + 60) {
+  // D. Near-summit bitmap plate (renders when route has custom summitNear override or no procedural routeTheme)
+  if (!useProceduralSummitVista && summitPlate && viewTopY <= summitPlateBottomY + 60) {
     const sMinCol = Math.floor((viewLeftX - summitPlateLeftX) / plateWorldW);
     const sMaxCol = Math.floor((viewRightX - summitPlateLeftX) / plateWorldW);
     for (let col = sMinCol; col <= sMaxCol; col++) {
