@@ -1001,6 +1001,14 @@ export default function App() {
   const bannerTimerRef = useRef<number | null>(null);
   const lastPointerImpulseMsRef = useRef(0);
   const lastSafeTorsoVelYRef = useRef(0);
+  const canvasRectRef = useRef<{ left: number; top: number; width: number; height: number } | null>(
+    null
+  );
+  const lastPelvisReachCalcRef = useRef<{ ms: number; x: number; y: number }>({
+    ms: 0,
+    x: 0,
+    y: 0,
+  });
 
   // 3-Second "岩间静谧" Pre-Climb Intro Cutscene + Dynamic Pacing / Micro-Weather Refs
   const INTRO_DURATION_SEC = 3.0;
@@ -2398,18 +2406,157 @@ export default function App() {
     setMuted(next);
   }, [muted]);
 
-  const screenToWorld = useCallback((clientX: number, clientY: number): Vec2 => {
+  const refreshCanvasRect = useCallback(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return { x: 0, y: 0 };
-    const rect = canvas.getBoundingClientRect();
-    const sx = clientX - rect.left;
-    const sy = clientY - rect.top;
-    const cam = cameraRef.current;
-    return {
-      x: (sx - rect.width * 0.5) / cam.zoom + cam.x,
-      y: (sy - rect.height * 0.52) / cam.zoom + cam.y,
-    };
+    if (!canvas) return null;
+    const r = canvas.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) {
+      const cached = { left: r.left, top: r.top, width: r.width, height: r.height };
+      canvasRectRef.current = cached;
+      return cached;
+    }
+    return canvasRectRef.current;
   }, []);
+
+  const commitHoverInfo = useCallback((next: HoverInfo | null) => {
+    setHoverInfo((prev) => {
+      if (prev === next) return prev;
+      if (!prev || !next) return next;
+      if (
+        prev.hold?.id === next.hold?.id &&
+        prev.suggestedLimb === next.suggestedLimb &&
+        prev.reachable === next.reachable &&
+        prev.dynoEligible === next.dynoEligible &&
+        prev.stabilityHint === next.stabilityHint
+      ) {
+        return prev;
+      }
+      return next;
+    });
+  }, []);
+
+  const getMobileDpiHitMetrics = useCallback(
+    (isTouch: boolean, contactSizeCssPx = 0) => {
+      if (!isTouch) {
+        return {
+          limbRadius: 19,
+          limbOverlapRadius: 19,
+          explicitLimbRadius: 24,
+          explicitPelvisRadius: 30,
+          pelvisRadius: 18,
+          holdSnapRadius: 30,
+          holdHoverRadius: 36,
+          moveOutThreshold: 10,
+          disambigThreshold: 7,
+          anchorPenalty: 4,
+          overlapAnchorPenalty: 4,
+        };
+      }
+      const rect = canvasRectRef.current ?? refreshCanvasRect();
+      const dpr = Math.max(1, Math.min(4, window.devicePixelRatio || 1));
+      const zoom = Math.max(0.55, Math.min(1.35, cameraRef.current.zoom || 0.85));
+      const minViewportCss = rect
+        ? Math.min(rect.width, rect.height)
+        : Math.min(window.innerWidth || 390, window.innerHeight || 844);
+
+      // Dynamic device-DPI + compact phone viewport + camera zoom + contact area compensation
+      const dpiBoost = 1 + Math.max(0, Math.min(2.5, dpr - 1)) * 0.085;
+      const compactBoost =
+        minViewportCss < 430 ? 1 + Math.min(1, (430 - minViewportCss) / 110) * 0.16 : 1;
+      const zoomComp = Math.max(0.92, Math.min(1.32, 0.9 / zoom));
+      const contactComp =
+        contactSizeCssPx > 10 ? Math.max(0.95, Math.min(1.16, contactSizeCssPx / 28)) : 1;
+
+      const dynamicScale = Math.max(
+        1.0,
+        Math.min(1.52, dpiBoost * compactBoost * zoomComp * contactComp)
+      );
+      // Slightly tighter compensation when limbs overlap so small-screen taps stay discriminative
+      const overlapScale = Math.max(1.0, Math.min(1.38, 1 + (dynamicScale - 1) * 0.78));
+
+      return {
+        limbRadius: Math.min(42, 27 * dynamicScale),
+        limbOverlapRadius: Math.min(36, 25 * overlapScale),
+        explicitLimbRadius: Math.min(48, 34 * dynamicScale),
+        explicitPelvisRadius: Math.min(56, 42 * dynamicScale),
+        pelvisRadius: Math.min(36, 24 * dynamicScale),
+        holdSnapRadius: Math.min(58, 44 * Math.min(1.24, dynamicScale)),
+        holdHoverRadius: Math.min(60, 48 * Math.min(1.22, dynamicScale)),
+        moveOutThreshold: Math.max(8, Math.min(12.5, 11.5 / Math.sqrt(dpiBoost))),
+        disambigThreshold: Math.max(6.5, Math.min(9.5, 8.8 / Math.sqrt(dpiBoost))),
+        anchorPenalty: 4,
+        overlapAnchorPenalty: 6.5,
+      };
+    },
+    [refreshCanvasRect]
+  );
+
+  const extractLowLatencyPointerCoords = useCallback(
+    (
+      e: React.PointerEvent<HTMLCanvasElement>,
+      allowPrediction: boolean
+    ): { clientX: number; clientY: number } => {
+      const native = e.nativeEvent as PointerEvent & {
+        getCoalescedEvents?: () => PointerEvent[];
+        getPredictedEvents?: () => PointerEvent[];
+      };
+
+      // Use freshest coalesced sub-frame sample on high-refresh-rate (90/120/240Hz) touchscreens
+      let clientX = e.clientX;
+      let clientY = e.clientY;
+      if (typeof native.getCoalescedEvents === 'function') {
+        const coalesced = native.getCoalescedEvents();
+        if (coalesced && coalesced.length > 0) {
+          const latest = coalesced[coalesced.length - 1];
+          if (Number.isFinite(latest.clientX) && Number.isFinite(latest.clientY)) {
+            clientX = latest.clientX;
+            clientY = latest.clientY;
+          }
+        }
+      }
+
+      // Subtle clamped forward prediction during active touch drags reduces touch-to-glass lag
+      if (
+        allowPrediction &&
+        e.pointerType === 'touch' &&
+        typeof native.getPredictedEvents === 'function'
+      ) {
+        const predicted = native.getPredictedEvents();
+        if (predicted && predicted.length > 0) {
+          const nextSample = predicted[0];
+          if (Number.isFinite(nextSample.clientX) && Number.isFinite(nextSample.clientY)) {
+            const pdx = nextSample.clientX - clientX;
+            const pdy = nextSample.clientY - clientY;
+            const pDist = Math.hypot(pdx, pdy);
+            if (pDist >= 1.5 && pDist <= 42) {
+              const clampedStep = Math.min(7.5, pDist * 0.42);
+              const ratio = clampedStep / pDist;
+              clientX += pdx * ratio;
+              clientY += pdy * ratio;
+            }
+          }
+        }
+      }
+
+      return { clientX, clientY };
+    },
+    []
+  );
+
+  const screenToWorld = useCallback(
+    (clientX: number, clientY: number): Vec2 => {
+      const rect = canvasRectRef.current ?? refreshCanvasRect();
+      if (!rect || rect.width <= 0 || rect.height <= 0) return { x: 0, y: 0 };
+      const sx = clientX - rect.left;
+      const sy = clientY - rect.top;
+      const cam = cameraRef.current;
+      return {
+        x: (sx - rect.width * 0.5) / cam.zoom + cam.x,
+        y: (sy - rect.height * 0.52) / cam.zoom + cam.y,
+      };
+    },
+    [refreshCanvasRect]
+  );
 
   const findHoldHover = useCallback(
     (clientX: number, clientY: number, isTouch: boolean): HoverInfo | null => {
@@ -2417,7 +2564,7 @@ export default function App() {
       const worldPos = screenToWorld(clientX, clientY);
       const climber = climberRef.current;
 
-      const hitRadius = isTouch ? 48 : 36;
+      const hitRadius = getMobileDpiHitMetrics(isTouch).holdHoverRadius;
       let closestHold: Hold | null = null;
       let closestD = hitRadius;
       for (const h of worldRef.current.holds) {
@@ -2493,7 +2640,7 @@ export default function App() {
         worldPos,
       };
     },
-    [screenToWorld]
+    [getMobileDpiHitMetrics, screenToWorld]
   );
 
   const triggerSummit = useCallback(() => {
@@ -3003,6 +3150,11 @@ export default function App() {
       }
 
       const isTouch = e.pointerType === 'touch';
+      // Refresh cached canvas rect once on pointerdown so dynamic mobile URL bars stay accurate,
+      // while high-refresh-rate pointermove runs with zero synchronous layout reflows.
+      refreshCanvasRect();
+      const contactSizeCssPx = isTouch ? Math.max(e.width || 0, e.height || 0) : 0;
+      const hitMetrics = getMobileDpiHitMetrics(isTouch, contactSizeCssPx);
       const worldPos = screenToWorld(e.clientX, e.clientY);
 
       const startLimbDrag = (hitLimb: LimbId) => {
@@ -3042,6 +3194,11 @@ export default function App() {
           startWorldPos: worldPos,
           startOffset: { ...climber.pelvisOffset },
         };
+        lastPelvisReachCalcRef.current = {
+          ms: 0,
+          x: climber.pelvisOffset.x,
+          y: climber.pelvisOffset.y,
+        };
         setSelectedControlNode('pelvis');
         soundEngine.playLimbTick();
         triggerHapticPreset('tick');
@@ -3069,12 +3226,12 @@ export default function App() {
         const explicitNode = explicitControlNodeRef.current;
 
         // 1. Optional Precision Assist Override (only when the player explicitly tapped a button in the bottom bar):
-        // Gives a generous grab radius for that chosen node without ever blocking normal direct dragging.
+        // Gives a DPI-compensated grab radius for that chosen node without ever blocking normal direct dragging.
         if (explicitNode === 'pelvis' || pelvisControlLockedRef.current) {
           if (!activePelvisDragRef.current) {
             const dPelvisHandle = dist(worldPos, handleLayout.pelvis.handle);
             const dPelvisAnchor = dist(worldPos, handleLayout.pelvis.anchor);
-            if (Math.min(dPelvisHandle, dPelvisAnchor) <= (isTouch ? 42 : 30)) {
+            if (Math.min(dPelvisHandle, dPelvisAnchor) <= hitMetrics.explicitPelvisRadius) {
               explicitControlNodeRef.current = null;
               startPelvisDrag();
               return;
@@ -3086,14 +3243,14 @@ export default function App() {
             dist(worldPos, explicitLimbNode.handle),
             dist(worldPos, explicitLimbNode.anchor)
           );
-          if (dExplicit <= (isTouch ? 34 : 24)) {
+          if (dExplicit <= hitMetrics.explicitLimbRadius) {
             explicitControlNodeRef.current = null;
             startLimbDrag(explicitNode);
             return;
           }
         }
 
-        // 2. Direct On-Character Limb Hitbox (ALWAYS active, even when limbs overlap!):
+        // 2. Direct On-Character Limb Hitbox (ALWAYS active, with DPI & small-screen dynamic radius compensation):
         // Smart overlap filter: if multiple limbs overlap and some are dangling (holdId === null) while
         // others are gripping (holdId !== null), strictly force-select the dangling limb(s).
         if (!activeLimbDragRef.current && !pendingLimbDisambigRef.current) {
@@ -3102,8 +3259,13 @@ export default function App() {
             const node = handleLayout.limbs[id];
             const dHandle = dist(worldPos, node.handle);
             const dAnchor = dist(worldPos, node.anchor);
-            const effD = Math.min(dHandle, dAnchor + 4);
-            const hitRadius = node.overlapped ? (isTouch ? 26 : 19) : isTouch ? 27 : 19;
+            const anchorPenalty = node.overlapped
+              ? hitMetrics.overlapAnchorPenalty
+              : hitMetrics.anchorPenalty;
+            const effD = Math.min(dHandle, dAnchor + anchorPenalty);
+            const hitRadius = node.overlapped
+              ? hitMetrics.limbOverlapRadius
+              : hitMetrics.limbRadius;
             if (effD < hitRadius) {
               matched.push({ id, effD, dHandle });
             }
@@ -3136,10 +3298,9 @@ export default function App() {
           }
         }
 
-        // 3. Direct Pelvis / Center-of-Gravity Drag Hitbox (ALWAYS active on the rendered/evaded waist reticle)
+        // 3. Direct Pelvis / Center-of-Gravity Drag Hitbox (DPI-compensated on the rendered/evaded waist reticle)
         if (!activePelvisDragRef.current) {
-          const pelvisRadius = isTouch ? 24 : 18;
-          if (dist(worldPos, handleLayout.pelvis.handle) <= pelvisRadius) {
+          if (dist(worldPos, handleLayout.pelvis.handle) <= hitMetrics.pelvisRadius) {
             explicitControlNodeRef.current = null;
             startPelvisDrag();
             return;
@@ -3168,11 +3329,18 @@ export default function App() {
 
       const info = findHoldHover(e.clientX, e.clientY, isTouch);
       hoverRef.current = info;
-      setHoverInfo(info);
+      commitHoverInfo(info);
       // Background tap/press NEVER starts a Dyno charge — Dyno requires actively dragging a hand to an upper hold
       dynoChargeRef.current = null;
     },
-    [findHoldHover, handleSelectLimb, screenToWorld]
+    [
+      commitHoverInfo,
+      findHoldHover,
+      getMobileDpiHitMetrics,
+      handleSelectLimb,
+      refreshCanvasRect,
+      screenToWorld,
+    ]
   );
 
   const handlePointerMove = useCallback(
@@ -3250,10 +3418,11 @@ export default function App() {
         }
       };
 
-      // Active pelvis/CoM drag handling (modifies player intent pelvisOffset, solved continuously by physics)
+      // Active pelvis/CoM drag handling (low-latency coalesced/predicted sampling, throttled reach scan)
       const pelvisDrag = activePelvisDragRef.current;
       if (phaseRef.current === 'PLAYING' && pelvisDrag && pelvisDrag.pointerId === e.pointerId) {
-        const worldPos = screenToWorld(e.clientX, e.clientY);
+        const { clientX, clientY } = extractLowLatencyPointerCoords(e, true);
+        const worldPos = screenToWorld(clientX, clientY);
         if (!pelvisDrag.hasMoved && dist(worldPos, pelvisDrag.startWorldPos) > 6) {
           pelvisDrag.hasMoved = true;
         }
@@ -3301,25 +3470,38 @@ export default function App() {
 
         manualPelvisTimerRef.current = 3.2;
         stallTimerRef.current = 0;
-        reachableIdsRef.current = getReachableHoldIds(
-          climber,
-          worldRef.current.holds,
-          lockedLimbRef.current
-        );
+
+        // Throttle full reachable-hold scan on 120Hz/240Hz touchscreens without delaying pelvis response
+        const nowMs = performance.now();
+        const lastCalc = lastPelvisReachCalcRef.current;
+        if (
+          nowMs - lastCalc.ms >= 16 ||
+          Math.hypot(nextOffset.x - lastCalc.x, nextOffset.y - lastCalc.y) >= 2.2
+        ) {
+          lastPelvisReachCalcRef.current = { ms: nowMs, x: nextOffset.x, y: nextOffset.y };
+          reachableIdsRef.current = getReachableHoldIds(
+            climber,
+            worldRef.current.holds,
+            lockedLimbRef.current
+          );
+        }
         enforcePointerImpulseThreshold();
         return;
       }
 
-      // Pending ambiguous overlap disambiguation: resolve limb on first 7-9px drag by direction + reachable holds
+      const hitMetrics = getMobileDpiHitMetrics(isTouch);
+
+      // Pending ambiguous overlap disambiguation: resolve limb on first drag by direction + reachable holds
       const pendingDisambig = pendingLimbDisambigRef.current;
       if (
         phaseRef.current === 'PLAYING' &&
         pendingDisambig &&
         pendingDisambig.pointerId === e.pointerId
       ) {
-        const curWorldPos = screenToWorld(e.clientX, e.clientY);
+        const { clientX, clientY } = extractLowLatencyPointerCoords(e, false);
+        const curWorldPos = screenToWorld(clientX, clientY);
         const moveD = dist(curWorldPos, pendingDisambig.startWorldPos);
-        if (moveD < (isTouch ? 9 : 7)) {
+        if (moveD < hitMetrics.disambigThreshold) {
           return;
         }
         const chosenLimb = resolveDirectionalLimbCandidate(
@@ -3352,14 +3534,15 @@ export default function App() {
         triggerHapticPreset('tick');
       }
 
-      // Active direct limb drag handling (with touch fingertip anti-occlusion aim lift)
+      // Active direct limb drag handling (high-refresh-rate coalesced/predicted sampling + touch anti-occlusion aim lift)
       const drag = activeLimbDragRef.current;
       if (phaseRef.current === 'PLAYING' && drag && drag.pointerId === e.pointerId) {
-        const rawWorldPos = screenToWorld(e.clientX, e.clientY);
+        const { clientX, clientY } = extractLowLatencyPointerCoords(e, true);
+        const rawWorldPos = screenToWorld(clientX, clientY);
         const limb = climber.limbs[drag.limbId];
         const movedDist = dist(rawWorldPos, drag.startWorldPos);
 
-        if (!drag.hasMovedOut && movedDist > (isTouch ? 12 : 10)) {
+        if (!drag.hasMovedOut && movedDist > hitMetrics.moveOutThreshold) {
           drag.hasMovedOut = true;
           if (limb.holdId !== null) {
             const otherAnchored = (['leftHand', 'rightHand', 'leftFoot', 'rightFoot'] as LimbId[]).filter(
@@ -3416,9 +3599,9 @@ export default function App() {
         const { clampedPos, aimPos } = clampLimbTarget(climber, drag.limbId, aimWorldPos);
         drag.targetPos = aimPos;
 
-        // Search nearby hold for snap adsorption
+        // Search nearby hold for snap adsorption (DPI-compensated on touch screens)
         const prevSnapId = drag.snappedHold?.id ?? null;
-        const snapRadius = isTouch ? 44 : 30;
+        const snapRadius = hitMetrics.holdSnapRadius;
         let closestHold: Hold | null = null;
         let bestD = snapRadius;
         for (const h of worldRef.current.holds) {
@@ -3495,7 +3678,7 @@ export default function App() {
             worldPos: aimPos,
           };
           hoverRef.current = previewHover;
-          setHoverInfo(previewHover);
+          commitHoverInfo(previewHover);
         } else {
           limb.pos = clampedPos;
           drag.snappedHold = null;
@@ -3505,7 +3688,7 @@ export default function App() {
           setActiveDragReason(null);
           dynoChargeRef.current = null;
           hoverRef.current = null;
-          setHoverInfo(null);
+          commitHoverInfo(null);
         }
 
         const lookDx = aimPos.x - climber.torsoPos.x;
@@ -3519,8 +3702,9 @@ export default function App() {
         pointerDownPosRef.current &&
         peekPointerIdRef.current === e.pointerId
       ) {
-        const dy = e.clientY - pointerDownPosRef.current.y;
-        const dx = e.clientX - pointerDownPosRef.current.x;
+        const { clientX, clientY } = extractLowLatencyPointerCoords(e, false);
+        const dy = clientY - pointerDownPosRef.current.y;
+        const dx = clientX - pointerDownPosRef.current.x;
         if (isDraggingPeekRef.current || Math.hypot(dx, dy) > 14) {
           isDraggingPeekRef.current = true;
           dynoChargeRef.current = null;
@@ -3532,7 +3716,7 @@ export default function App() {
             minPeek,
             Math.min(120, peekOffsetYRef.current - dy / zoom)
           );
-          pointerDownPosRef.current = { x: e.clientX, y: e.clientY };
+          pointerDownPosRef.current = { x: clientX, y: clientY };
           return;
         }
       }
@@ -3541,9 +3725,10 @@ export default function App() {
         return;
       }
 
-      const info = findHoldHover(e.clientX, e.clientY, isTouch);
+      const { clientX, clientY } = extractLowLatencyPointerCoords(e, false);
+      const info = findHoldHover(clientX, clientY, isTouch);
       hoverRef.current = info;
-      setHoverInfo(info);
+      commitHoverInfo(info);
 
       if (info?.hold && !isReadingRouteRef.current) {
         const dx = info.hold.x - climberRef.current.torsoPos.x;
@@ -3551,7 +3736,15 @@ export default function App() {
       }
       enforcePointerImpulseThreshold();
     },
-    [findHoldHover, handleSelectLimb, screenToWorld, showBanner]
+    [
+      commitHoverInfo,
+      extractLowLatencyPointerCoords,
+      findHoldHover,
+      getMobileDpiHitMetrics,
+      handleSelectLimb,
+      screenToWorld,
+      showBanner,
+    ]
   );
 
   const handlePointerUp = useCallback(
@@ -3839,10 +4032,18 @@ export default function App() {
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
       canvas.width = Math.floor(window.innerWidth * dpr);
       canvas.height = Math.floor(window.innerHeight * dpr);
+      refreshCanvasRect();
+    };
+
+    const handleViewportShift = () => {
+      refreshCanvasRect();
     };
 
     handleResize();
     window.addEventListener('resize', handleResize);
+    window.addEventListener('orientationchange', handleResize);
+    window.addEventListener('scroll', handleViewportShift, { passive: true });
+    window.visualViewport?.addEventListener('resize', handleResize);
 
     const frame = (now: number) => {
       const rawDt = (now - lastTime) / 1000;
@@ -5522,11 +5723,15 @@ export default function App() {
     return () => {
       cancelAnimationFrame(rafId);
       window.removeEventListener('resize', handleResize);
+      window.removeEventListener('orientationchange', handleResize);
+      window.removeEventListener('scroll', handleViewportShift);
+      window.visualViewport?.removeEventListener('resize', handleResize);
     };
   }, [
     completeIntroCutscene,
     markRoadbookProgress,
     recordCurrentAttempt,
+    refreshCanvasRect,
     showBanner,
     showTacticalHint,
     spawnParticles,
