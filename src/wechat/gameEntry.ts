@@ -14,7 +14,11 @@ import { soundEngine } from '../game/audio';
 import { ClimbingEngine } from '../game/engine/ClimbingEngine';
 import { getPlatformAdapter, platformNowMs } from '../platform/runtime';
 import { AssetRegistry } from '../visual/AssetRegistry';
-import { installWeChatArtRegistrationHook } from './wxAssetLoader';
+import {
+  hydrateWeChatDefaultWallArt,
+  hydrateWeChatSummitArt,
+  installWeChatArtRegistrationHook,
+} from './wxAssetLoader';
 import { WxCanvasUI } from './wxCanvasUI';
 import { initWeChatRuntime } from './wxRuntime';
 import { WxTouch, WxTouchEvent } from './wxTypes';
@@ -24,15 +28,27 @@ AssetRegistry.applyManifest(AssetRegistry.getDefaultManifest());
 installWeChatArtRegistrationHook();
 
 let engineRef: ClimbingEngine | null = null;
+let uiRef: WxCanvasUI | null = null;
+let cachedViewport: ReturnType<typeof getPlatformAdapter> extends { getViewportMetrics: () => infer R }
+  ? R
+  : never;
+
+// High-refresh-rate touch move coalescing buffer (processes freshest sample per pointer before render)
+const pendingMoveByPointer = new Map<number, WxTouch>();
 
 const runtime = initWeChatRuntime({
   onHide: () => {
+    pendingMoveByPointer.clear();
+    uiRef?.resetInteractionState();
     engineRef?.setPaused(true);
     soundEngine.suspendForBackground();
   },
   onShow: () => {
     engineRef?.setPaused(false);
     soundEngine.resumeFromBackground();
+  },
+  onResize: (nextVp) => {
+    cachedViewport = nextVp;
   },
   onShare: () => {
     const e = engineRef;
@@ -45,12 +61,22 @@ const runtime = initWeChatRuntime({
   },
 });
 
+cachedViewport = runtime.viewport;
+
 const engine = new ClimbingEngine();
 engineRef = engine;
 const ui = new WxCanvasUI();
+uiRef = ui;
 
-// High-refresh-rate touch move coalescing buffer (processes freshest sample per pointer before render)
-const pendingMoveByPointer = new Map<number, WxTouch>();
+// Non-blocking preload of the 11 wide mountain paintings + default granite wall for live Title cliff
+void hydrateWeChatSummitArt();
+void hydrateWeChatDefaultWallArt();
+
+function getTouchPointerId(touch: WxTouch, fallbackIndex: number): number {
+  return typeof touch.identifier === 'number' && Number.isFinite(touch.identifier)
+    ? touch.identifier
+    : fallbackIndex;
+}
 
 function extractContactSize(touch: WxTouch): number {
   const rx = typeof touch.radiusX === 'number' && Number.isFinite(touch.radiusX) ? touch.radiusX * 2 : 0;
@@ -60,14 +86,14 @@ function extractContactSize(touch: WxTouch): number {
 
 function flushPendingMoves(): void {
   if (pendingMoveByPointer.size === 0) return;
-  pendingMoveByPointer.forEach((touch) => {
+  pendingMoveByPointer.forEach((touch, pointerId) => {
     const x = touch.clientX ?? touch.pageX ?? 0;
     const y = touch.clientY ?? touch.pageY ?? 0;
-    if (ui.handleTouchMove(engine, touch.identifier, x, y)) {
+    if (ui.handleTouchMove(engine, pointerId, x, y)) {
       return;
     }
     engine.onPointerMove({
-      pointerId: touch.identifier,
+      pointerId,
       x,
       y,
       isTouch: true,
@@ -79,16 +105,18 @@ function flushPendingMoves(): void {
 
 runtime.wx.onTouchStart((res: WxTouchEvent) => {
   const list = res?.changedTouches ?? [];
+  const nowMs = platformNowMs();
   for (let i = 0; i < list.length; i++) {
     const t = list[i];
+    const pid = getTouchPointerId(t, i);
     const x = t.clientX ?? t.pageX ?? 0;
     const y = t.clientY ?? t.pageY ?? 0;
     soundEngine.init();
-    if (ui.handleTouchStart(engine, t.identifier, x, y)) {
+    if (ui.handleTouchStart(engine, pid, x, y, nowMs)) {
       continue;
     }
     engine.onPointerDown({
-      pointerId: t.identifier,
+      pointerId: pid,
       x,
       y,
       isTouch: true,
@@ -101,7 +129,7 @@ runtime.wx.onTouchMove((res: WxTouchEvent) => {
   const list = res?.changedTouches ?? [];
   for (let i = 0; i < list.length; i++) {
     const t = list[i];
-    pendingMoveByPointer.set(t.identifier, t);
+    pendingMoveByPointer.set(getTouchPointerId(t, i), t);
   }
 });
 
@@ -110,14 +138,15 @@ runtime.wx.onTouchEnd((res: WxTouchEvent) => {
   const list = res?.changedTouches ?? [];
   for (let i = 0; i < list.length; i++) {
     const t = list[i];
+    const pid = getTouchPointerId(t, i);
     const x = t.clientX ?? t.pageX ?? 0;
     const y = t.clientY ?? t.pageY ?? 0;
-    pendingMoveByPointer.delete(t.identifier);
-    if (ui.handleTouchEnd(engine, t.identifier, x, y)) {
+    pendingMoveByPointer.delete(pid);
+    if (ui.handleTouchEnd(engine, pid, x, y)) {
       continue;
     }
     engine.onPointerUp({
-      pointerId: t.identifier,
+      pointerId: pid,
       x,
       y,
       isTouch: true,
@@ -130,11 +159,12 @@ runtime.wx.onTouchCancel((res: WxTouchEvent) => {
   const list = res?.changedTouches ?? [];
   for (let i = 0; i < list.length; i++) {
     const t = list[i];
-    pendingMoveByPointer.delete(t.identifier);
-    if (ui.handleTouchCancel(t.identifier)) {
+    const pid = getTouchPointerId(t, i);
+    pendingMoveByPointer.delete(pid);
+    if (ui.handleTouchCancel(pid)) {
       continue;
     }
-    engine.onPointerCancel(t.identifier);
+    engine.onPointerCancel(pid);
   }
 });
 
@@ -144,7 +174,6 @@ const scheduleFrame: (cb: () => void) => number =
     ? (cb) => globalThis.requestAnimationFrame(cb)
     : (cb) => setTimeout(cb, 16) as unknown as number;
 
-let cachedViewport = runtime.viewport;
 let frameCounter = 0;
 
 function tick(): void {

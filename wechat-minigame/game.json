@@ -11,6 +11,14 @@
     {
       "name": "artpack_granite",
       "root": "subpackages/artpack_granite/"
+    },
+    {
+      "name": "artpack_ice",
+      "root": "subpackages/artpack_ice/"
+    },
+    {
+      "name": "artpack_summits",
+      "root": "subpackages/artpack_summits/"
     }
   ]
 }

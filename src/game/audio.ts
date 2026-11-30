@@ -315,34 +315,52 @@ class SoundEngine {
     });
   }
 
+  private setParamTarget(
+    param: AudioParam | undefined | null,
+    target: number,
+    now: number,
+    timeConstant: number
+  ) {
+    if (!param) return;
+    if (typeof param.setTargetAtTime === 'function') {
+      param.setTargetAtTime(target, now, timeConstant);
+    } else if (typeof param.linearRampToValueAtTime === 'function') {
+      param.linearRampToValueAtTime(target, now + Math.max(0.05, timeConstant * 2));
+    } else if (typeof param.setValueAtTime === 'function') {
+      param.setValueAtTime(target, now);
+    } else {
+      param.value = target;
+    }
+  }
+
   public setMuted(mute: boolean) {
     this.muted = mute;
     if (mute) stopHaptic();
     if (!this.ctx) return;
     const now = this.ctx.currentTime;
     if (this.masterGain) {
-      this.masterGain.gain.setTargetAtTime(mute ? 0 : 0.96, now, 0.06);
+      this.setParamTarget(this.masterGain.gain, mute ? 0 : 0.96, now, 0.06);
     }
     if (this.windGain) {
-      this.windGain.gain.setTargetAtTime(mute ? 0 : 0.032, now, 0.14);
+      this.setParamTarget(this.windGain.gain, mute ? 0 : 0.032, now, 0.14);
     }
     if (this.howlGain) {
-      this.howlGain.gain.setTargetAtTime(mute ? 0 : 0.012, now, 0.14);
+      this.setParamTarget(this.howlGain.gain, mute ? 0 : 0.012, now, 0.14);
     }
     if (this.howlOscGain) {
-      this.howlOscGain.gain.setTargetAtTime(mute ? 0 : 0.004, now, 0.14);
+      this.setParamTarget(this.howlOscGain.gain, mute ? 0 : 0.004, now, 0.14);
     }
     if (this.shriekGain && mute) {
-      this.shriekGain.gain.setTargetAtTime(0, now, 0.12);
+      this.setParamTarget(this.shriekGain.gain, 0, now, 0.12);
     }
     if (this.alpineSubGain && mute) {
-      this.alpineSubGain.gain.setTargetAtTime(0, now, 0.14);
+      this.setParamTarget(this.alpineSubGain.gain, 0, now, 0.14);
     }
     if (this.echoWetGain) {
-      this.echoWetGain.gain.setTargetAtTime(mute ? 0 : 0.2, now, 0.12);
+      this.setParamTarget(this.echoWetGain.gain, mute ? 0 : 0.2, now, 0.12);
     }
     if (this.weatherGain && mute) {
-      this.weatherGain.gain.setTargetAtTime(0, now, 0.1);
+      this.setParamTarget(this.weatherGain.gain, 0, now, 0.1);
     }
   }
 
@@ -624,8 +642,8 @@ class SoundEngine {
     if (this.ambientDuckFilter && this.ambientBus) {
       const duckCutoff = 14000 * Math.pow(460 / 14000, duck);
       const duckGain = 1 - duck * 0.34;
-      this.ambientDuckFilter.frequency.setTargetAtTime(duckCutoff, now, 0.25);
-      this.ambientBus.gain.setTargetAtTime(duckGain, now, 0.25);
+      this.setParamTarget(this.ambientDuckFilter.frequency, duckCutoff, now, 0.25);
+      this.setParamTarget(this.ambientBus.gain, duckGain, now, 0.25);
     }
 
     // 1. Broad alpine wind bed: rises from sheltered warm low breeze to roaring ridge airflow
@@ -633,9 +651,9 @@ class SoundEngine {
       const freq = 205 + altCurve * 440 + gustMag * 220 + glacialBoost * 110;
       const qVal = 1.25 + altCurve * 0.95;
       const vol = (0.018 + altCurve * 0.038 + gustMag * 0.026 + stormBoost * 0.018) * lullMult;
-      this.windFilter.frequency.setTargetAtTime(freq, now, 0.35);
-      this.windFilter.Q.setTargetAtTime(qVal, now, 0.45);
-      this.windGain.gain.setTargetAtTime(Math.min(0.088, vol), now, 0.35);
+      this.setParamTarget(this.windFilter.frequency, freq, now, 0.35);
+      this.setParamTarget(this.windFilter.Q, qVal, now, 0.45);
+      this.setParamTarget(this.windGain.gain, Math.min(0.088, vol), now, 0.35);
     }
 
     // 2A. Mid-high ridge howling wind: pitch, resonance Q & harmonic whistle climb steeply with altM
@@ -650,17 +668,18 @@ class SoundEngine {
           glacialBoost * 0.009) *
         lullMult;
 
-      this.howlFilter.frequency.setTargetAtTime(howlPitch, now, 0.4);
-      this.howlFilter.Q.setTargetAtTime(Math.min(17, howlQ), now, 0.45);
-      this.howlGain.gain.setTargetAtTime(Math.min(0.072, howlStrength), now, 0.4);
-      this.howlOsc.frequency.setTargetAtTime(howlPitch * (1.015 + altCurve * 0.025), now, 0.42);
-      this.howlOscGain.gain.setTargetAtTime(
+      this.setParamTarget(this.howlFilter.frequency, howlPitch, now, 0.4);
+      this.setParamTarget(this.howlFilter.Q, Math.min(17, howlQ), now, 0.45);
+      this.setParamTarget(this.howlGain.gain, Math.min(0.072, howlStrength), now, 0.4);
+      this.setParamTarget(this.howlOsc.frequency, howlPitch * (1.015 + altCurve * 0.025), now, 0.42);
+      this.setParamTarget(
+        this.howlOscGain.gain,
         Math.min(0.016, howlStrength * (0.2 + altCurve * 0.1)),
         now,
         0.4
       );
       if (this.howlEchoSend) {
-        this.howlEchoSend.gain.setTargetAtTime((0.18 + altCurve * 0.36) * lullMult, now, 0.45);
+        this.setParamTarget(this.howlEchoSend.gain, (0.18 + altCurve * 0.36) * lullMult, now, 0.45);
       }
     }
 
@@ -673,23 +692,23 @@ class SoundEngine {
         shriekPresence *
         (0.005 + shriekPresence * 0.016 + gustMag * 0.01 + stormBoost * 0.014) *
         lullMult;
-      this.shriekFilter.frequency.setTargetAtTime(shriekPitch, now, 0.45);
-      this.shriekFilter.Q.setTargetAtTime(shriekQ, now, 0.5);
-      this.shriekGain.gain.setTargetAtTime(Math.min(0.032, shriekVol), now, 0.45);
+      this.setParamTarget(this.shriekFilter.frequency, shriekPitch, now, 0.45);
+      this.setParamTarget(this.shriekFilter.Q, shriekQ, now, 0.5);
+      this.setParamTarget(this.shriekGain.gain, Math.min(0.032, shriekVol), now, 0.45);
     }
 
     // 3. Weather hiss (rain vs blowing snow vs quiet valley)
     if (this.weatherFilter && this.weatherGain) {
       if (weatherType === 'rain') {
         this.weatherFilter.type = 'bandpass';
-        this.weatherFilter.frequency.setTargetAtTime(2350 + gustMag * 520, now, 0.3);
-        this.weatherGain.gain.setTargetAtTime(0.028 * weatherIntensity, now, 0.3);
+        this.setParamTarget(this.weatherFilter.frequency, 2350 + gustMag * 520, now, 0.3);
+        this.setParamTarget(this.weatherGain.gain, 0.028 * weatherIntensity, now, 0.3);
       } else if (weatherType === 'snowstorm') {
         this.weatherFilter.type = 'highpass';
-        this.weatherFilter.frequency.setTargetAtTime(1320 + altCurve * 560, now, 0.3);
-        this.weatherGain.gain.setTargetAtTime(0.024 * weatherIntensity * lullMult, now, 0.3);
+        this.setParamTarget(this.weatherFilter.frequency, 1320 + altCurve * 560, now, 0.3);
+        this.setParamTarget(this.weatherGain.gain, 0.024 * weatherIntensity * lullMult, now, 0.3);
       } else {
-        this.weatherGain.gain.setTargetAtTime(0, now, 0.35);
+        this.setParamTarget(this.weatherGain.gain, 0, now, 0.35);
       }
     }
 
@@ -697,8 +716,8 @@ class SoundEngine {
     if (this.alpineSubFilter && this.alpineSubGain) {
       const subCutoff = 76 + altCurve * 56 + gustMag * 28;
       const subVol = 0.004 + altCurve * 0.016 + glacialBoost * 0.009 + gustMag * 0.006;
-      this.alpineSubFilter.frequency.setTargetAtTime(subCutoff, now, 0.5);
-      this.alpineSubGain.gain.setTargetAtTime(Math.min(0.032, subVol), now, 0.5);
+      this.setParamTarget(this.alpineSubFilter.frequency, subCutoff, now, 0.5);
+      this.setParamTarget(this.alpineSubGain.gain, Math.min(0.032, subVol), now, 0.5);
     }
 
     // 5. Rock Canyon Echo acoustics: wider gorge delay, brighter ice-rock bounce & longer decay as altM rises
@@ -721,13 +740,13 @@ class SoundEngine {
       const fbB = 0.16 + altCurve * 0.19;
       const wet = 0.14 + altCurve * 0.24 + glacialBoost * 0.06;
 
-      this.echoDelayA.delayTime.setTargetAtTime(delayA, now, 0.8);
-      this.echoDelayB.delayTime.setTargetAtTime(delayB, now, 0.8);
-      this.echoDampA.frequency.setTargetAtTime(dampA, now, 0.6);
-      this.echoDampB.frequency.setTargetAtTime(dampB, now, 0.6);
-      this.echoFeedbackA.gain.setTargetAtTime(Math.min(0.46, fbA), now, 0.6);
-      this.echoFeedbackB.gain.setTargetAtTime(Math.min(0.4, fbB), now, 0.6);
-      this.echoWetGain.gain.setTargetAtTime(Math.min(0.44, wet), now, 0.55);
+      this.setParamTarget(this.echoDelayA.delayTime, delayA, now, 0.8);
+      this.setParamTarget(this.echoDelayB.delayTime, delayB, now, 0.8);
+      this.setParamTarget(this.echoDampA.frequency, dampA, now, 0.6);
+      this.setParamTarget(this.echoDampB.frequency, dampB, now, 0.6);
+      this.setParamTarget(this.echoFeedbackA.gain, Math.min(0.46, fbA), now, 0.6);
+      this.setParamTarget(this.echoFeedbackB.gain, Math.min(0.4, fbB), now, 0.6);
+      this.setParamTarget(this.echoWetGain.gain, Math.min(0.44, wet), now, 0.55);
     }
   }
 

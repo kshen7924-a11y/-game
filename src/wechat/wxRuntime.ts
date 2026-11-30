@@ -67,6 +67,121 @@ function readWxViewport(wx: WxMiniGameAPI): PlatformViewportMetrics {
 }
 
 /**
+ * Polyfills CanvasRenderingContext2D.roundRect when absent in WeChat DevTools or older native Canvas 2D engines.
+ * Supports scalar radius and 1–4 element radius tuples per the HTML Canvas 2D specification.
+ */
+function roundRectPolyfill(
+  this: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radii: number | number[] = 0
+): void {
+  if (w < 0) {
+    x += w;
+    w = -w;
+  }
+  if (h < 0) {
+    y += h;
+    h = -h;
+  }
+  let tl = 0;
+  let tr = 0;
+  let br = 0;
+  let bl = 0;
+  if (typeof radii === 'number') {
+    tl = tr = br = bl = Math.max(0, radii);
+  } else if (Array.isArray(radii) && radii.length > 0) {
+    const r0 = Math.max(0, Number(radii[0]) || 0);
+    const r1 = radii.length > 1 ? Math.max(0, Number(radii[1]) || 0) : r0;
+    const r2 = radii.length > 2 ? Math.max(0, Number(radii[2]) || 0) : r0;
+    const r3 = radii.length > 3 ? Math.max(0, Number(radii[3]) || 0) : r1;
+    tl = r0;
+    tr = r1;
+    br = r2;
+    bl = r3;
+  }
+  const maxR = Math.min(w * 0.5, h * 0.5);
+  tl = Math.min(tl, maxR);
+  tr = Math.min(tr, maxR);
+  br = Math.min(br, maxR);
+  bl = Math.min(bl, maxR);
+
+  this.moveTo(x + tl, y);
+  this.lineTo(x + w - tr, y);
+  if (tr > 0) this.quadraticCurveTo(x + w, y, x + w, y + tr);
+  this.lineTo(x + w, y + h - br);
+  if (br > 0) this.quadraticCurveTo(x + w, y + h, x + w - br, y + h);
+  this.lineTo(x + bl, y + h);
+  if (bl > 0) this.quadraticCurveTo(x, y + h, x, y + h - bl);
+  this.lineTo(x, y + tl);
+  if (tl > 0) this.quadraticCurveTo(x, y, x + tl, y);
+  this.closePath();
+}
+
+function ensureCanvasRoundRect(ctx: CanvasRenderingContext2D | null | undefined): void {
+  if (!ctx || typeof ctx.roundRect === 'function') return;
+  try {
+    const proto = Object.getPrototypeOf(ctx);
+    if (proto && typeof proto.roundRect !== 'function') {
+      proto.roundRect = roundRectPolyfill;
+    }
+  } catch {
+    // Ignore read-only prototype
+  }
+  if (typeof ctx.roundRect !== 'function') {
+    (ctx as unknown as { roundRect: typeof roundRectPolyfill }).roundRect = roundRectPolyfill;
+  }
+}
+
+/**
+ * Creates a strictly monotonic millisecond clock immune to WeChat's microsecond-vs-millisecond
+ * `wx.getPerformance().now()` discrepancies across DevTools, iOS, and Android base libraries.
+ */
+function createCalibratedMsClock(wx: WxMiniGameAPI): () => number {
+  const perf = typeof wx.getPerformance === 'function' ? wx.getPerformance() : null;
+  const startWallMs = Date.now();
+  const startPerfRaw = perf && typeof perf.now === 'function' ? perf.now() : null;
+  let perfScale: number | null = null;
+  let lastMs = 0;
+
+  return () => {
+    const wallElapsed = Math.max(0, Date.now() - startWallMs);
+    let candidate = wallElapsed;
+
+    if (perf && startPerfRaw !== null && typeof perf.now === 'function') {
+      const rawDelta = perf.now() - startPerfRaw;
+      if (Number.isFinite(rawDelta) && rawDelta >= 0) {
+        if (perfScale === null && wallElapsed >= 40) {
+          // Auto-detect whether wx.getPerformance().now() ticks in microseconds (~1000x) or milliseconds (~1x)
+          const ratio = rawDelta / Math.max(1, wallElapsed);
+          if (ratio > 100 && ratio < 10000) {
+            perfScale = 0.001;
+          } else if (ratio >= 0.1 && ratio <= 10) {
+            perfScale = 1;
+          } else {
+            perfScale = 0; // Unreliable clock -> stick with wallElapsed
+          }
+        }
+        if (perfScale === 1) {
+          candidate = rawDelta;
+        } else if (perfScale === 0.001) {
+          candidate = rawDelta * 0.001;
+        }
+      }
+    }
+
+    if (candidate < lastMs) {
+      candidate = lastMs;
+    } else {
+      lastMs = candidate;
+    }
+    return candidate;
+  };
+}
+
+/**
  * Initialize the official WeChat Mini Game runtime.
  * CRITICAL: Calls `wx.createCanvas()` FIRST to obtain the primary on-screen display canvas.
  * All subsequent `createOffscreenCanvas()` calls through `PlatformAdapter` create offscreen canvases.
@@ -74,6 +189,7 @@ function readWxViewport(wx: WxMiniGameAPI): PlatformViewportMetrics {
 export function initWeChatRuntime(hooks?: {
   onShow?: () => void;
   onHide?: () => void;
+  onResize?: (vp: PlatformViewportMetrics) => void;
   onShare?: () => { title: string; imageUrl?: string; query?: string };
 }): WeChatRuntimeContext {
   const wx = getWxApi();
@@ -91,20 +207,15 @@ export function initWeChatRuntime(hooks?: {
   if (!ctx) {
     throw new Error('Failed to acquire 2D rendering context from wx.createCanvas().');
   }
+  ensureCanvasRoundRect(ctx);
 
   // 2. Register official WeChat PlatformAdapter for all shared engine/audio/visual modules
-  const perf = typeof wx.getPerformance === 'function' ? wx.getPerformance() : null;
-  const startWallMs = Date.now();
+  const readNowMs = createCalibratedMsClock(wx);
 
   const wxAdapter: PlatformAdapter = {
     kind: 'wechat',
     nowMs() {
-      if (perf && typeof perf.now === 'function') {
-        const v = perf.now();
-        // WeChat Android returns microseconds in some older SDK versions; normalize to ms
-        return v > 1e12 ? v / 1000 : v;
-      }
-      return Date.now() - startWallMs;
+      return readNowMs();
     },
     isHidden() {
       return wxAppHidden;
@@ -114,6 +225,8 @@ export function initWeChatRuntime(hooks?: {
         const c = wx.createCanvas();
         c.width = Math.max(1, Math.round(width));
         c.height = Math.max(1, Math.round(height));
+        const offCtx = c.getContext('2d');
+        ensureCanvasRoundRect(offCtx);
         return c as unknown as HTMLCanvasElement;
       } catch {
         return null;
@@ -186,7 +299,7 @@ export function initWeChatRuntime(hooks?: {
       if (typeof globalThis.requestAnimationFrame === 'function') {
         return globalThis.requestAnimationFrame(cb);
       }
-      return Number(globalThis.setTimeout(() => cb(Date.now() - startWallMs), 16));
+      return Number(globalThis.setTimeout(() => cb(readNowMs()), 16));
     },
     cancelAnimationFrame(id) {
       if (typeof globalThis.cancelAnimationFrame === 'function') {
@@ -207,7 +320,7 @@ export function initWeChatRuntime(hooks?: {
   };
   registerPlatformAdapter(wxAdapter);
 
-  // 3. Configure 60fps target & lifecycle / audio interruption listeners
+  // 3. Configure 60fps target & lifecycle / resize / audio interruption listeners
   try {
     wx.setPreferredFramesPerSecond?.(60);
   } catch {
@@ -224,6 +337,20 @@ export function initWeChatRuntime(hooks?: {
     wxAppHidden = true;
     setPlatformAppHidden(true);
     hooks?.onHide?.();
+  });
+
+  wx.onWindowResize?.(() => {
+    const nextVp = readWxViewport(wx);
+    const targetW = Math.round(nextVp.width * nextVp.dpr);
+    const targetH = Math.round(nextVp.height * nextVp.dpr);
+    if (mainCanvas.width !== targetW || mainCanvas.height !== targetH) {
+      mainCanvas.width = targetW;
+      mainCanvas.height = targetH;
+    }
+    if (activeWxRuntime) {
+      activeWxRuntime.viewport = nextVp;
+    }
+    hooks?.onResize?.(nextVp);
   });
 
   wx.onAudioInterruptionBegin?.(() => {
@@ -258,6 +385,8 @@ export function initWeChatRuntime(hooks?: {
   return activeWxRuntime;
 }
 
+let activeKeyboardCleanup: (() => void) | null = null;
+
 export function promptWeChatNickname(
   currentName: string,
   onConfirm: (nextName: string) => void,
@@ -266,17 +395,47 @@ export function promptWeChatNickname(
   const wx = getWxApi();
   if (!wx || typeof wx.showKeyboard !== 'function') return;
 
-  const handleConfirm = (res: { value: string }) => {
+  // Always detach any previous keyboard listeners before opening a new prompt
+  if (activeKeyboardCleanup) {
+    activeKeyboardCleanup();
+    activeKeyboardCleanup = null;
+  }
+
+  let settled = false;
+  const cleanup = () => {
     wx.offKeyboardConfirm?.(handleConfirm);
-    wx.hideKeyboard?.();
-    const trimmed = (res?.value ?? '').trim().slice(0, maxLength);
-    if (trimmed) {
+    wx.offKeyboardComplete?.(handleComplete);
+    if (activeKeyboardCleanup === cleanup) {
+      activeKeyboardCleanup = null;
+    }
+  };
+
+  const applyValue = (raw: string | undefined, shouldHide: boolean) => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    if (shouldHide) {
+      wx.hideKeyboard?.();
+    }
+    const trimmed = (raw ?? '').trim().slice(0, maxLength);
+    if (trimmed && trimmed !== currentName.trim()) {
       onConfirm(trimmed);
       wx.showToast?.({ title: `已更新昵称：${trimmed}`, icon: 'none', duration: 1400 });
     }
   };
 
+  const handleConfirm = (res: { value: string }) => {
+    applyValue(res?.value, true);
+  };
+
+  const handleComplete = (res: { value: string }) => {
+    // Cleanup even when the user taps outside to dismiss the keyboard without hitting Confirm
+    applyValue(res?.value, false);
+  };
+
+  activeKeyboardCleanup = cleanup;
   wx.onKeyboardConfirm?.(handleConfirm);
+  wx.onKeyboardComplete?.(handleComplete);
   wx.showKeyboard({
     defaultValue: currentName,
     maxLength,

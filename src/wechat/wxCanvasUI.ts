@@ -3,17 +3,42 @@ import { ClimbingEngine } from '../game/engine/ClimbingEngine';
 import {
   BADGES,
   CLIMBER_SKINS,
+  hasHoldHintsEnabled,
   isRouteBookSupported,
   LOADOUT_OPTIONS,
   ROUTES,
 } from '../game/mountain';
 import { formatClimbDuration, getFirstAscentProfile, selectSummitQuote } from '../game/summitLore';
-import { LimbId, LoadoutId, RouteConfig } from '../game/types';
+import {
+  BadgeInfo,
+  ClimberGender,
+  LimbId,
+  LoadoutId,
+  OverallRatingGrade,
+  RouteConfig,
+  SummitSequenceStage,
+  TutorialState,
+} from '../game/types';
 import { PlatformViewportMetrics } from '../platform/runtime';
-import { hydrateWeChatRouteArt } from './wxAssetLoader';
+import { AssetRegistry } from '../visual/AssetRegistry';
+import {
+  getWeChatUiImage,
+  hydrateWeChatRouteArt,
+  hydrateWeChatSummitArt,
+} from './wxAssetLoader';
 import { promptWeChatNickname, triggerWeChatShare } from './wxRuntime';
+import {
+  drawCharacterBackStandingCanvas,
+  drawContainImage,
+  drawCoverImage,
+  drawRouteMedallionCanvas,
+  drawSkinMiniPreviewCanvas,
+  drawWxIcon,
+  WxIconName,
+} from './wxVectorArt';
 
-type TitleTab = 'routes' | 'manual' | 'gear' | 'profile';
+type HubTab = 'routes' | 'gear' | 'character' | 'badges';
+type TierFilter = 'all' | 'entry' | 'mid' | 'master';
 
 interface HitRect {
   id: string;
@@ -24,177 +49,458 @@ interface HitRect {
   onTap: () => void;
 }
 
+interface ScrollRegion {
+  rect: { x: number; y: number; w: number; h: number };
+  y: number;
+  max: number;
+  velocity: number;
+}
+
 const INK = '#141820';
-const PAPER = '#F4EDE0';
-const PAPER_ALT = '#EAE0CE';
+const PAPER = '#F4F1EA';
+const PAPER_HEADER = '#EFECE3';
+const PAPER_ALT = '#EAE6DC';
+const PAPER_SOFT = '#FAF8F2';
+const ORANGE = '#EA580C';
 const AMBER = '#F59E0B';
 const AMBER_DARK = '#B45309';
 const EMERALD = '#15803D';
 const SKY = '#0369A1';
-const CRIMSON = '#DC2626';
+const CRIMSON = '#B91C1C';
 const SLATE_TEXT = '#475569';
+const SLATE_MUTED = '#64748B';
 const FONT_FAMILY = '-apple-system, "PingFang SC", "Helvetica Neue", sans-serif';
+const MONO_FAMILY = '"Menlo", "SF Mono", "PingFang SC", monospace';
 
-function roundRectPath(
-  ctx: CanvasRenderingContext2D,
-  x: number,
-  y: number,
-  w: number,
-  h: number,
-  r: number
-): void {
-  const rr = Math.min(r, w * 0.5, h * 0.5);
-  ctx.beginPath();
-  ctx.moveTo(x + rr, y);
-  ctx.lineTo(x + w - rr, y);
-  ctx.quadraticCurveTo(x + w, y, x + w, y + rr);
-  ctx.lineTo(x + w, y + h - rr);
-  ctx.quadraticCurveTo(x + w, y + h, x + w - rr, y + h);
-  ctx.lineTo(x + rr, y + h);
-  ctx.quadraticCurveTo(x, y + h, x, y + h - rr);
-  ctx.lineTo(x, y + rr);
-  ctx.quadraticCurveTo(x, y, x + rr, y);
-  ctx.closePath();
+const TIER_FILTERS: { id: TierFilter; label: string }[] = [
+  { id: 'all', label: '全部' },
+  { id: 'entry', label: '启蒙·初级' },
+  { id: 'mid', label: '中级·高级' },
+  { id: 'master', label: '大师绝巅' },
+];
+
+const RANDOM_NAMES: Record<ClimberGender, string[]> = {
+  male: ['林风', '陆沉', '顾川', '程远', '纪珩', '孤影'],
+  female: ['青岚', '苏晚', '沈霜', '许晴', '闻溪', '孤影'],
+};
+
+const CLIMBER_BODY_PROFILES: Record<
+  ClimberGender,
+  {
+    heightCm: number;
+    weightKg: number;
+    wingspanCm: number;
+    apeIndexLabel: string;
+    strengthRatio: string;
+    styleTag: string;
+    contourDesc: string;
+  }
+> = {
+  male: {
+    heightCm: 178,
+    weightKg: 66,
+    wingspanCm: 184,
+    apeIndexLabel: '+6 cm',
+    strengthRatio: '1.42×',
+    styleTag: '长距锁点 · 全能大岩壁',
+    contourDesc: '标准宽肩',
+  },
+  female: {
+    heightCm: 166,
+    weightKg: 53,
+    wingspanCm: 171,
+    apeIndexLabel: '+5 cm',
+    strengthRatio: '1.48×',
+    styleTag: '轻盈耐力 · 精细微抠点',
+    contourDesc: '收腰编发',
+  },
+};
+
+const LOADOUT_GEAR_WEIGHT_KG: Record<LoadoutId, string> = {
+  light: '4.2',
+  balanced: '6.8',
+  heavy: '9.5',
+  'free-solo': '0.4',
+};
+
+const RATING_BADGE_COLORS: Record<OverallRatingGrade, { bg: string; fg: string; border: string }> = {
+  SSS: { bg: '#F59E0B', fg: '#141820', border: '#FDE68A' },
+  'S+': { bg: '#F59E0B', fg: '#141820', border: '#F4F1EA' },
+  S: { bg: '#059669', fg: '#FFFFFF', border: '#F4F1EA' },
+  A: { bg: '#0369A1', fg: '#FFFFFF', border: '#F4F1EA' },
+  B: { bg: '#334155', fg: '#FFFFFF', border: '#F4F1EA' },
+  C: { bg: '#57534E', fg: '#FFFFFF', border: '#F4F1EA' },
+};
+
+const LIMB_STRAIN_ELEVATED = 0.52;
+const LIMB_STRAIN_CRITICAL = 0.65;
+
+function matchesTierFilter(route: RouteConfig, filter: TierFilter): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'entry') return route.tier <= 4;
+  if (filter === 'mid') return route.tier >= 5 && route.tier <= 8;
+  return route.tier >= 9;
 }
 
-function drawPanel(
+function formatDailyDisplayName(route: RouteConfig): string {
+  if (!route.isDailyChallenge) return route.name;
+  return route.name.startsWith('今日神山') ? route.name : `今日神山 · ${route.name}`;
+}
+
+function getTutorialText(tutorial: TutorialState, isFreeSolo = false): string {
+  if (tutorial.variant === 'advanced') {
+    const advTexts: Record<number, string> = {
+      0: '进阶教学 1/4 · 双击手脚关节或拖至空处可独立松开支点',
+      1: '进阶教学 2/4 · 拖动腰部环可手动移重心，双击回中',
+      2: '进阶教学 3/4 · 遇侧拉点拖腰反向倾压；三点稳固可甩臂',
+      3: '进阶教学 4/4 · 已掌握进阶操作，继续向顶峰攀登！',
+    };
+    return advTexts[tutorial.step] ?? advTexts[3];
+  }
+  const basicTexts: Record<number, string> = {
+    0: '教学 1/5 · 按住右手关节拖向金色岩点，松手抓握',
+    1: '教学 2/5 · 按住脚部拖向下方金色岩点跟进双脚',
+    2: '教学 3/5 · 点击右侧边缘「岩钉」固定保护点',
+    3: '教学 4/5 · 点击右侧边缘「镁粉」擦粉，提升抓力',
+    4: isFreeSolo
+      ? '基础完成 · 徒手无岩钉镁粉，向顶峰攀登！'
+      : '教学 5/5 · 已掌握基础攀登，向顶峰攀登！',
+  };
+  return basicTexts[tutorial.step] ?? basicTexts[4];
+}
+
+function getFallTechniqueTips(
+  diag: string,
+  isFreeSolo: boolean,
+  pitonsPlaced: number,
+  progressPct: number
+): { title: string; detail: string }[] {
+  const tips: { title: string; detail: string }[] = [];
+  if (diag.includes('锈蚀')) {
+    tips.push(
+      {
+        title: '不盲信老旧锈钉 · 做好冗余保护',
+        detail: '野外旧钉受风化强度难测，路过关键路段时补打可靠新钉做冗余保护才能稳稳拉停。',
+      },
+      {
+        title: '难点前主动布设岩钉（降低冲坠系数）',
+        detail: '先锋攀登切忌省钉，进入高难地形或横移前就应打入岩钉挂绳缩短下坠距离。',
+      }
+    );
+  } else if (diag.includes('耐力耗尽') || diag.includes('无力')) {
+    tips.push(
+      {
+        title: '直臂悬垂 · 以腿代手',
+        detail: '伸直手臂把体重挂在骨骼上，把 70% 以上体重交给双脚蹬踩，能大幅延缓小臂力竭。',
+      },
+      {
+        title: '节奏停顿 · 轮流甩手排酸',
+        detail: '到达稳固三点姿态时主动停下点击「甩臂」排酸，恢复耐力后再进下一难段。',
+      }
+    );
+  } else if (diag.includes('侧拉') || diag.includes('反扣') || diag.includes('重心方向')) {
+    tips.push(
+      {
+        title: '重心对抗发力（Opposition）',
+        detail: '侧拉点需把身体向相反一侧倾斜压住岩缘；反扣点则抬高双脚靠手脚对抗锁稳。',
+      },
+      {
+        title: '贴壁送髋（Hip-in）',
+        detail: '拖动腰部重心环让骨盆贴近岩壁，重心越靠里，手指承受的向外掀翻力越小。',
+      }
+    );
+  } else if (diag.includes('镁粉') || diag.includes('冰霜') || diag.includes('湿滑')) {
+    tips.push(
+      {
+        title: '提前补粉 · 拒绝临阵打滑',
+        detail: '潮湿、结霜岩面摩擦力骤降，应在进入难段前的稳点提前涂抹镁粉吸汗增摩。',
+      },
+      {
+        title: '静态控身（Static Move）',
+        detail: '湿滑岩点忌讳猛冲猛拽，踩实双脚后用平稳的静态重心转移过渡更稳。',
+      }
+    );
+  } else if (diag.includes('跃抓') || diag.includes('腾空')) {
+    tips.push(
+      {
+        title: '动态跃抓靠腿不靠手（Dyno）',
+        detail: '跃抓爆发力来自下肢蹬伸；起跳前务必踩实双脚、确认落点干爽并蓄足力。',
+      },
+      {
+        title: '难点动态前先打保护钉',
+        detail: '做高风险动态动作前先在稳点打入岩钉，即便没扣住也能靠保护绳缓冲。',
+      }
+    );
+  } else if (diag.includes('脆岩') || diag.includes('碎裂') || diag.includes('颤动')) {
+    tips.push(
+      {
+        title: '试重快过 · 不久留松动岩块',
+        detail: '遇到风化脆岩或震动点应先轻踩试重、看好下一落点一踩即过，避免久压单点。',
+      },
+      {
+        title: '起攀读线 · 识别陷阱支点',
+        detail: '善用路书读线提前规划主路径，避开脆岩与偏远孤点干扰分支。',
+      }
+    );
+  } else if (diag.includes('过载') || diag.includes('失衡') || diag.includes('支撑点')) {
+    tips.push(
+      {
+        title: '严守「三点固定」原则',
+        detail: '伸手探点前先确认另外三肢（尤其是双脚）踩稳，避免悬空时支点骤减失衡。',
+      },
+      {
+        title: '先上脚、再探手（Footwork First）',
+        detail: '够不到高点时别硬扯手臂，先把双脚挪高抬起骨盆，高点自然落入舒适抓区。',
+      }
+    );
+  } else {
+    tips.push(
+      {
+        title: '难点前主动布设岩钉（降低冲坠系数）',
+        detail: '进入高难地形或横移前提前打入岩钉挂绳，缩短下坠距离与冲击伤。',
+      },
+      {
+        title: '先上脚、再探手（Footwork First）',
+        detail: '优先把双脚踩高、重心送稳，再伸手抓取上方岩点，既省力又稳贴岩壁。',
+      }
+    );
+  }
+
+  if (isFreeSolo) {
+    tips[1] = {
+      title: '徒手独攀 · 100% 确定性原则',
+      detail: '无保护模式没有岩钉与存档容错，起攀前务必读透线路，只做完全有把握的静态衔接。',
+    };
+  } else if (
+    diag.includes('缺少已固定的岩钉保护') &&
+    pitonsPlaced === 0 &&
+    progressPct >= 20 &&
+    !diag.includes('锈蚀') &&
+    !diag.includes('跃抓')
+  ) {
+    tips[1] = {
+      title: '难点前主动布设岩钉（降低冲坠系数）',
+      detail: '本次攀登尚未打入任何岩钉；进入难段前提前布设保护点才能把冲坠控制在安全范围。',
+    };
+  }
+  return tips;
+}
+
+function drawBox(
   ctx: CanvasRenderingContext2D,
   x: number,
   y: number,
   w: number,
   h: number,
-  options?: {
+  opts?: {
     fill?: string;
     stroke?: string;
     lineWidth?: number;
-    radius?: number;
     shadowOffset?: number;
+    shadowColor?: string;
   }
 ): void {
-  const radius = options?.radius ?? 8;
-  const shadow = options?.shadowOffset ?? 0;
+  const shadow = opts?.shadowOffset ?? 0;
   if (shadow > 0) {
-    roundRectPath(ctx, x + shadow, y + shadow, w, h, radius);
-    ctx.fillStyle = 'rgba(20, 24, 32, 0.22)';
-    ctx.fill();
+    ctx.fillStyle = opts?.shadowColor ?? INK;
+    ctx.fillRect(x + shadow, y + shadow, w, h);
   }
-  roundRectPath(ctx, x, y, w, h, radius);
-  ctx.fillStyle = options?.fill ?? PAPER;
-  ctx.fill();
-  if ((options?.lineWidth ?? 1.5) > 0) {
-    ctx.lineWidth = options?.lineWidth ?? 1.5;
-    ctx.strokeStyle = options?.stroke ?? INK;
-    ctx.stroke();
+  if (opts?.fill) {
+    ctx.fillStyle = opts.fill;
+    ctx.fillRect(x, y, w, h);
+  }
+  const lw = opts?.lineWidth ?? 0;
+  if (lw > 0 && opts?.stroke) {
+    ctx.lineWidth = lw;
+    ctx.strokeStyle = opts.stroke;
+    ctx.strokeRect(x + lw * 0.5, y + lw * 0.5, Math.max(0, w - lw), Math.max(0, h - lw));
   }
 }
 
-function drawWrappedText(
+function measureWrappedLines(
   ctx: CanvasRenderingContext2D,
   text: string,
-  x: number,
-  y: number,
   maxWidth: number,
-  lineHeight: number,
-  maxLines = 4
-): number {
-  const chars = Array.from(text);
+  maxLines = 8
+): string[] {
+  const lines: string[] = [];
   let line = '';
-  let lineCount = 0;
-  let curY = y;
+  const chars = Array.from(text);
 
   for (let i = 0; i < chars.length; i++) {
     const ch = chars[i];
     if (ch === '\n') {
-      ctx.fillText(line, x, curY);
-      lineCount += 1;
-      curY += lineHeight;
+      lines.push(line);
       line = '';
-      if (lineCount >= maxLines) return curY;
+      if (lines.length >= maxLines) return lines;
       continue;
     }
     const test = line + ch;
     if (ctx.measureText(test).width > maxWidth && line.length > 0) {
-      if (lineCount + 1 >= maxLines) {
-        ctx.fillText(line.slice(0, Math.max(0, line.length - 1)) + '…', x, curY);
-        return curY + lineHeight;
+      if (lines.length + 1 >= maxLines) {
+        lines.push(line.slice(0, Math.max(0, line.length - 1)) + '…');
+        return lines;
       }
-      ctx.fillText(line, x, curY);
-      lineCount += 1;
-      curY += lineHeight;
+      lines.push(line);
       line = ch;
     } else {
       line = test;
     }
   }
-  if (line.length > 0 && lineCount < maxLines) {
-    ctx.fillText(line, x, curY);
+  if (line.length > 0 && lines.length < maxLines) {
+    lines.push(line);
+  }
+  return lines;
+}
+
+function drawWrappedLines(
+  ctx: CanvasRenderingContext2D,
+  lines: string[],
+  x: number,
+  y: number,
+  lineHeight: number
+): number {
+  let curY = y;
+  for (let i = 0; i < lines.length; i++) {
+    ctx.fillText(lines[i], x, curY);
     curY += lineHeight;
   }
   return curY;
 }
 
+function truncateText(ctx: CanvasRenderingContext2D, text: string, maxWidth: number): string {
+  if (ctx.measureText(text).width <= maxWidth) return text;
+  const chars = Array.from(text);
+  let out = '';
+  for (let i = 0; i < chars.length; i++) {
+    if (ctx.measureText(out + chars[i] + '…').width > maxWidth) break;
+    out += chars[i];
+  }
+  return out + '…';
+}
+
 export class WxCanvasUI {
-  private titleTab: TitleTab = 'routes';
-  private scrollY = 0;
-  private scrollMax = 0;
-  private scrollVelocity = 0;
+  private activeTab: HubTab = 'routes';
+  private tierFilter: TierFilter = 'all';
+  private detailRoute: RouteConfig | null = null;
+  private summitHideCard = false;
+
+  // Separate scroll state for Title workspace, Route Detail modal, and Fallen/Summit modals
+  private mainScroll: ScrollRegion = { rect: { x: 0, y: 0, w: 0, h: 0 }, y: 0, max: 0, velocity: 0 };
+  private modalScroll: ScrollRegion = { rect: { x: 0, y: 0, w: 0, h: 0 }, y: 0, max: 0, velocity: 0 };
+
+  private activeScrollTarget: ScrollRegion | null = null;
   private scrollDragPointerId: number | null = null;
   private scrollStartY = 0;
   private scrollLastY = 0;
   private scrollMoved = false;
-  private scrollAreaRect: { x: number; y: number; w: number; h: number } | null = null;
+
   private hitRects: HitRect[] = [];
   private uiOwnedPointerId: number | null = null;
-  private summitHideCard = false;
+
+  // Summit ceremony timing & 550ms anti-accidental-tap lock (1:1 with SummitOverlay.tsx)
+  private trackedSummitStage: SummitSequenceStage | null = null;
+  private trackedPhase: string = 'TITLE_MENU';
+  private summitStageEnteredAtMs = 0;
+
+  private readonly badgeById: Map<string, BadgeInfo>;
+
+  constructor() {
+    this.badgeById = new Map(BADGES.map((b) => [b.id, b]));
+  }
 
   public startRouteWithArt(engine: ClimbingEngine, route: RouteConfig): void {
+    this.detailRoute = null;
     this.summitHideCard = false;
+    this.modalScroll.y = 0;
+    this.modalScroll.velocity = 0;
     engine.startRoute(route);
     void hydrateWeChatRouteArt(route);
+  }
+
+  private openRouteDetail(engine: ClimbingEngine, route: RouteConfig): void {
+    if (!route.isDailyChallenge) {
+      engine.setSelectedRouteId(route.id);
+    }
+    this.detailRoute = route;
+    this.modalScroll.y = 0;
+    this.modalScroll.velocity = 0;
+    void hydrateWeChatSummitArt();
+  }
+
+  private isInRect(
+    x: number,
+    y: number,
+    r: { x: number; y: number; w: number; h: number }
+  ): boolean {
+    return r.w > 0 && r.h > 0 && x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
   }
 
   public handleTouchStart(
     engine: ClimbingEngine,
     pointerId: number,
     x: number,
-    y: number
+    y: number,
+    nowMs = Date.now()
   ): boolean {
-    // 1. Intro Stillness: tap anywhere skips cutscene immediately
+    // 1. Intro Stillness: allow skip after 0.55s breath (1:1 with IntroStillnessOverlay.tsx)
     if (engine.phase === 'PLAYING' && engine.introActive) {
-      engine.completeIntroCutscene();
+      if (engine.introElapsedSec >= 0.55) {
+        engine.completeIntroCutscene();
+      }
       this.uiOwnedPointerId = pointerId;
       return true;
     }
 
-    // 2. Summit Stage 1 / 2: tap anywhere advances stage (after brief visual lock)
+    // 2. Summit Stage 1 / 2: 550ms anti-accidental-tap lock before advancing
     if (engine.phase === 'SUMMIT') {
+      if (engine.summitStage === 'PAN_REVEAL') {
+        this.uiOwnedPointerId = pointerId;
+        return true;
+      }
       if (engine.summitStage === 'PIONEER_REVEAL' || engine.summitStage === 'QUOTE_REVEAL') {
-        engine.advanceSummitStage();
-        this.uiOwnedPointerId = pointerId;
-        return true;
-      }
-      if (this.summitHideCard) {
-        this.summitHideCard = false;
-        this.uiOwnedPointerId = pointerId;
-        return true;
-      }
-    }
-
-    // 3. Title screen scrollable area drag tracking
-    if (engine.phase === 'TITLE_MENU' && this.scrollAreaRect) {
-      const r = this.scrollAreaRect;
-      if (x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h) {
-        this.scrollDragPointerId = pointerId;
-        this.scrollStartY = y;
-        this.scrollLastY = y;
-        this.scrollMoved = false;
-        this.scrollVelocity = 0;
+        if (nowMs - this.summitStageEnteredAtMs >= 550) {
+          engine.advanceSummitStage();
+        }
         this.uiOwnedPointerId = pointerId;
         return true;
       }
     }
 
-    // 4. Direct UI button hit-test (reverse order so topmost button wins)
+    // 3. Scrollable modal region takes precedence when Route Detail, Summit Modal, or Fallen Modal is open
+    const hasScrollableModal =
+      (engine.phase === 'TITLE_MENU' && this.detailRoute !== null) ||
+      engine.phase === 'FALLEN' ||
+      (engine.phase === 'SUMMIT' && engine.summitStage === 'MODAL_READY' && !this.summitHideCard);
+
+    if (hasScrollableModal && this.isInRect(x, y, this.modalScroll.rect)) {
+      this.activeScrollTarget = this.modalScroll;
+      this.scrollDragPointerId = pointerId;
+      this.scrollStartY = y;
+      this.scrollLastY = y;
+      this.scrollMoved = false;
+      this.modalScroll.velocity = 0;
+      this.uiOwnedPointerId = pointerId;
+      return true;
+    }
+
+    // 4. Title screen main scrollable area
+    if (
+      engine.phase === 'TITLE_MENU' &&
+      this.detailRoute === null &&
+      this.isInRect(x, y, this.mainScroll.rect)
+    ) {
+      this.activeScrollTarget = this.mainScroll;
+      this.scrollDragPointerId = pointerId;
+      this.scrollStartY = y;
+      this.scrollLastY = y;
+      this.scrollMoved = false;
+      this.mainScroll.velocity = 0;
+      this.uiOwnedPointerId = pointerId;
+      return true;
+    }
+
+    // 5. Direct UI button hit-test (reverse order so topmost wins)
     for (let i = this.hitRects.length - 1; i >= 0; i--) {
       const btn = this.hitRects[i];
       if (x >= btn.x && x <= btn.x + btn.w && y >= btn.y && y <= btn.y + btn.h) {
@@ -204,12 +510,19 @@ export class WxCanvasUI {
       }
     }
 
-    // 5. Block pass-through to gameplay when full-screen overlays are active
-    if (engine.phase === 'TITLE_MENU' || engine.phase === 'FALLEN') {
+    // 6. Backdrop tap closes Route Detail Modal
+    if (engine.phase === 'TITLE_MENU' && this.detailRoute !== null) {
+      this.detailRoute = null;
       this.uiOwnedPointerId = pointerId;
       return true;
     }
-    if (engine.phase === 'SUMMIT' && engine.summitStage === 'MODAL_READY') {
+
+    // 7. Block pass-through when full-screen overlays are active
+    if (
+      engine.phase === 'TITLE_MENU' ||
+      engine.phase === 'FALLEN' ||
+      (engine.phase === 'SUMMIT' && engine.summitStage === 'MODAL_READY' && !this.summitHideCard)
+    ) {
       this.uiOwnedPointerId = pointerId;
       return true;
     }
@@ -223,15 +536,18 @@ export class WxCanvasUI {
     _x: number,
     y: number
   ): boolean {
-    if (this.scrollDragPointerId === pointerId) {
+    if (this.scrollDragPointerId === pointerId && this.activeScrollTarget) {
       const dy = y - this.scrollLastY;
       this.scrollLastY = y;
-      if (!this.scrollMoved && Math.abs(y - this.scrollStartY) > 8) {
+      if (!this.scrollMoved && Math.abs(y - this.scrollStartY) > 7) {
         this.scrollMoved = true;
       }
-      if (this.scrollMoved) {
-        this.scrollY = Math.max(0, Math.min(this.scrollMax, this.scrollY - dy));
-        this.scrollVelocity = -dy * 18;
+      if (this.scrollMoved && this.activeScrollTarget.max > 0) {
+        this.activeScrollTarget.y = Math.max(
+          0,
+          Math.min(this.activeScrollTarget.max, this.activeScrollTarget.y - dy)
+        );
+        this.activeScrollTarget.velocity = -dy * 18;
       }
       return true;
     }
@@ -247,6 +563,7 @@ export class WxCanvasUI {
     if (this.scrollDragPointerId === pointerId) {
       const wasDrag = this.scrollMoved;
       this.scrollDragPointerId = null;
+      this.activeScrollTarget = null;
       this.scrollMoved = false;
       this.uiOwnedPointerId = null;
       if (!wasDrag) {
@@ -270,6 +587,7 @@ export class WxCanvasUI {
   public handleTouchCancel(pointerId: number): boolean {
     if (this.scrollDragPointerId === pointerId) {
       this.scrollDragPointerId = null;
+      this.activeScrollTarget = null;
       this.scrollMoved = false;
       this.uiOwnedPointerId = null;
       return true;
@@ -281,6 +599,23 @@ export class WxCanvasUI {
     return false;
   }
 
+  public resetInteractionState(): void {
+    this.scrollDragPointerId = null;
+    this.activeScrollTarget = null;
+    this.scrollMoved = false;
+    this.uiOwnedPointerId = null;
+    this.mainScroll.velocity = 0;
+    this.modalScroll.velocity = 0;
+  }
+
+  private decayScroll(region: ScrollRegion): void {
+    if (this.activeScrollTarget !== region && Math.abs(region.velocity) > 1) {
+      region.y = Math.max(0, Math.min(region.max, region.y + region.velocity * (1 / 60)));
+      region.velocity *= 0.88;
+      if (Math.abs(region.velocity) < 2) region.velocity = 0;
+    }
+  }
+
   public render(
     ctx: CanvasRenderingContext2D,
     engine: ClimbingEngine,
@@ -288,500 +623,1364 @@ export class WxCanvasUI {
     nowMs: number
   ): void {
     this.hitRects = [];
-    this.scrollAreaRect = null;
+    this.mainScroll.rect = { x: 0, y: 0, w: 0, h: 0 };
+    this.modalScroll.rect = { x: 0, y: 0, w: 0, h: 0 };
 
-    // Inertial scroll decay for Title screen lists
-    if (this.scrollDragPointerId === null && Math.abs(this.scrollVelocity) > 1) {
-      this.scrollY = Math.max(
-        0,
-        Math.min(this.scrollMax, this.scrollY + this.scrollVelocity * (1 / 60))
-      );
-      this.scrollVelocity *= 0.88;
-      if (Math.abs(this.scrollVelocity) < 2) this.scrollVelocity = 0;
+    // Track summit stage / phase transitions for 550ms tap guard & badge light-up
+    if (this.trackedPhase !== engine.phase) {
+      this.trackedPhase = engine.phase;
+      this.summitHideCard = false;
+      this.modalScroll.y = 0;
+      this.modalScroll.velocity = 0;
+      if (engine.phase === 'SUMMIT') {
+        this.trackedSummitStage = engine.summitStage;
+        this.summitStageEnteredAtMs = nowMs;
+      } else {
+        this.trackedSummitStage = null;
+      }
+    } else if (engine.phase === 'SUMMIT' && this.trackedSummitStage !== engine.summitStage) {
+      this.trackedSummitStage = engine.summitStage;
+      this.summitStageEnteredAtMs = nowMs;
+      this.modalScroll.y = 0;
+      this.modalScroll.velocity = 0;
     }
+
+    this.decayScroll(this.mainScroll);
+    this.decayScroll(this.modalScroll);
 
     ctx.save();
     ctx.setTransform(viewport.dpr, 0, 0, viewport.dpr, 0, 0);
     ctx.textBaseline = 'middle';
 
     if (engine.phase === 'TITLE_MENU') {
-      this.renderTitleMenu(ctx, engine, viewport);
+      this.renderTitleHub(ctx, engine, viewport);
+      if (this.detailRoute) {
+        this.renderRouteDetailModal(ctx, engine, this.detailRoute, viewport);
+      }
     } else if (engine.phase === 'PLAYING') {
       if (engine.introActive) {
-        this.renderIntroOverlay(ctx, engine, viewport);
-      } else if (engine.isReadingRoute) {
-        this.renderRoadbookHUD(ctx, engine, viewport);
+        this.renderIntroStillness(ctx, engine, viewport);
       } else {
-        this.renderPlayingHUD(ctx, engine, viewport, nowMs);
+        this.renderGameHUD(ctx, engine, viewport, nowMs);
       }
     } else if (engine.phase === 'SUMMIT') {
-      this.renderSummitOverlay(ctx, engine, viewport);
+      this.renderSummitCeremony(ctx, engine, viewport, nowMs);
     } else if (engine.phase === 'FALLEN') {
-      this.renderFallenOverlay(ctx, engine, viewport);
+      this.renderFallenReviewModal(ctx, engine, viewport);
     }
 
     ctx.restore();
   }
 
   private addHit(id: string, x: number, y: number, w: number, h: number, onTap: () => void): void {
+    if (w <= 0 || h <= 0) return;
     this.hitRects.push({ id, x, y, w, h, onTap });
   }
 
-  private renderButton(
-    ctx: CanvasRenderingContext2D,
+  private addClippedHit(
     id: string,
     x: number,
     y: number,
     w: number,
     h: number,
-    label: string,
-    onTap: () => void,
-    options?: {
-      fill?: string;
-      textColor?: string;
-      borderColor?: string;
-      fontSize?: number;
-      sublabel?: string;
-      bold?: boolean;
-      radius?: number;
-      disabled?: boolean;
-    }
+    clipTop: number,
+    clipBottom: number,
+    onTap: () => void
   ): void {
-    const disabled = !!options?.disabled;
-    drawPanel(ctx, x, y, w, h, {
-      fill: disabled ? '#CBD5E1' : options?.fill ?? PAPER,
-      stroke: options?.borderColor ?? INK,
-      lineWidth: 1.5,
-      radius: options?.radius ?? 6,
-      shadowOffset: disabled ? 0 : 2,
-    });
-    ctx.fillStyle = disabled ? '#64748B' : options?.textColor ?? INK;
-    const fSize = options?.fontSize ?? 13;
-    ctx.font = `${options?.bold ? '700' : '600'} ${fSize}px ${FONT_FAMILY}`;
-    ctx.textAlign = 'center';
-    if (options?.sublabel) {
-      ctx.fillText(label, x + w * 0.5, y + h * 0.37);
-      ctx.font = `600 ${Math.max(10, fSize - 3)}px ${FONT_FAMILY}`;
-      ctx.fillStyle = disabled ? '#64748B' : SLATE_TEXT;
-      ctx.fillText(options.sublabel, x + w * 0.5, y + h * 0.72);
-    } else {
-      ctx.fillText(label, x + w * 0.5, y + h * 0.52);
-    }
-    if (!disabled) {
-      this.addHit(id, x, y, w, h, onTap);
-    }
+    const cy1 = Math.max(y, clipTop);
+    const cy2 = Math.min(y + h, clipBottom);
+    if (cy2 - cy1 < 4 || w <= 0) return;
+    this.hitRects.push({ id, x, y: cy1, w, h: cy2 - cy1, onTap });
   }
 
-  // ==================== 1. TITLE MENU ====================
+  private drawScrollbar(ctx: CanvasRenderingContext2D, region: ScrollRegion): void {
+    if (region.max <= 2 || region.rect.h <= 24) return;
+    const trackX = region.rect.x + region.rect.w - 5;
+    const trackY = region.rect.y + 6;
+    const trackH = region.rect.h - 12;
+    const totalContentH = region.rect.h + region.max;
+    const thumbH = Math.max(24, Math.min(trackH, (region.rect.h / totalContentH) * trackH));
+    const ratio = region.max > 0 ? Math.max(0, Math.min(1, region.y / region.max)) : 0;
+    const thumbY = trackY + ratio * (trackH - thumbH);
 
-  private renderTitleMenu(
+    ctx.save();
+    ctx.fillStyle = 'rgba(20, 24, 32, 0.1)';
+    ctx.fillRect(trackX, trackY, 3, trackH);
+    ctx.fillStyle = 'rgba(20, 24, 32, 0.42)';
+    ctx.fillRect(trackX, thumbY, 3, thumbH);
+    ctx.restore();
+  }
+
+  // ==================== 1. 4-TAB EXPEDITION HUB (1:1 TitleOverlay.tsx) ====================
+
+  private renderTitleHub(
     ctx: CanvasRenderingContext2D,
     engine: ClimbingEngine,
     vp: PlatformViewportMetrics
   ): void {
-    const padX = 14;
     const w = vp.width;
     const h = vp.height;
-    const topY = Math.max(vp.safeAreaTop + 8, 22);
-    const bottomSafe = Math.max(vp.safeAreaBottom, 14);
+    const outerPadX = 8;
+    const topSafe = Math.max(vp.safeAreaTop + 6, 16);
+    const bottomSafe = Math.max(vp.safeAreaBottom + 6, 10);
 
-    // Subtle atmospheric scrim over live mountain background
-    const scrim = ctx.createLinearGradient(0, 0, 0, h);
-    scrim.addColorStop(0, 'rgba(20, 24, 32, 0.54)');
-    scrim.addColorStop(0.55, 'rgba(20, 24, 32, 0.36)');
-    scrim.addColorStop(1, 'rgba(20, 24, 32, 0.76)');
-    ctx.fillStyle = scrim;
+    // Dim atmospheric backdrop over live mountain cliff
+    ctx.fillStyle = 'rgba(20, 24, 32, 0.68)';
     ctx.fillRect(0, 0, w, h);
 
-    // Brand Title Header (respecting WeChat capsule on top-right)
-    const headerMaxW = Math.max(180, w - vp.capsuleRightInset - padX - 8);
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#FEF3C7';
-    ctx.font = `800 22px ${FONT_FAMILY}`;
-    ctx.fillText('野外攀岩模拟器', padX, topY + 14, headerMaxW);
-    ctx.fillStyle = '#E2E8F0';
-    ctx.font = `500 11px ${FONT_FAMILY}`;
-    ctx.fillText(
-      `攀登者 ${engine.displayClimberName} · 已登顶 ${engine.completedRoutes.size}/${ROUTES.length} 峰`,
-      padX,
-      topY + 34,
-      headerMaxW
-    );
+    // Main Editorial Parchment Shell (2px #141820 border + hard offset shadow)
+    const shellX = outerPadX;
+    const shellY = Math.max(topSafe, vp.capsuleBottom + 4);
+    const shellW = w - outerPadX * 2;
+    const shellH = Math.max(360, h - shellY - bottomSafe);
 
-    // 4 Navigation Tabs
-    const tabY = Math.max(vp.capsuleBottom + 10, topY + 50);
-    const tabH = 38;
-    const tabs: { id: TitleTab; label: string }[] = [
-      { id: 'routes', label: '线路大厅' },
-      { id: 'manual', label: '攀登手册' },
-      { id: 'gear', label: '装备角色' },
-      { id: 'profile', label: '个人档案' },
-    ];
-    const tabW = (w - padX * 2 - 12) / 4;
-    tabs.forEach((tab, idx) => {
-      const tx = padX + idx * (tabW + 4);
-      const active = this.titleTab === tab.id;
-      this.renderButton(
-        ctx,
-        `tab-${tab.id}`,
-        tx,
-        tabY,
-        tabW,
-        tabH,
-        tab.label,
-        () => {
-          if (this.titleTab !== tab.id) {
-            this.titleTab = tab.id;
-            this.scrollY = 0;
-            this.scrollVelocity = 0;
-          }
-        },
-        {
-          fill: active ? AMBER : PAPER,
-          textColor: INK,
-          fontSize: 12,
-          bold: active,
-          radius: 6,
-        }
-      );
+    drawBox(ctx, shellX, shellY, shellW, shellH, {
+      fill: PAPER,
+      stroke: INK,
+      lineWidth: 2,
+      shadowOffset: 5,
     });
 
-    // Scrollable main content viewport
-    const contentTop = tabY + tabH + 10;
-    const ctaBarH = 64;
-    const contentBottom = h - bottomSafe - ctaBarH - 8;
-    const contentH = Math.max(180, contentBottom - contentTop);
-    const contentW = w - padX * 2;
-    this.scrollAreaRect = { x: padX, y: contentTop, w: contentW, h: contentH };
+    // Header Bar (#EFECE3)
+    const headerH = 82;
+    ctx.fillStyle = PAPER_HEADER;
+    ctx.fillRect(shellX + 2, shellY + 2, shellW - 4, headerH - 2);
+    ctx.fillStyle = INK;
+    ctx.fillRect(shellX, shellY + headerH, shellW, 2);
 
-    ctx.save();
-    roundRectPath(ctx, padX, contentTop, contentW, contentH, 10);
-    ctx.clip();
-
-    let curY = contentTop + 4 - this.scrollY;
-    const startY = curY;
-
-    if (this.titleTab === 'routes') {
-      // Daily Challenge Banner Card
-      const daily = engine.dailyRoute;
-      const dailyDone = !!(daily.dailyDateKey && engine.dailyCompleted.has(daily.dailyDateKey));
-      const dailyH = 74;
-      drawPanel(ctx, padX + 2, curY, contentW - 4, dailyH, {
-        fill: '#FEF3C7',
-        stroke: AMBER_DARK,
-        lineWidth: 2,
-        radius: 8,
-      });
-      ctx.textAlign = 'left';
-      ctx.fillStyle = AMBER_DARK;
-      ctx.font = `700 11px ${FONT_FAMILY}`;
-      ctx.fillText(
-        `每日挑战 · ${daily.dailyDateKey ?? '今日限定'}${dailyDone ? ' · 已完攀' : ''}`,
-        padX + 12,
-        curY + 18
-      );
-      ctx.fillStyle = INK;
-      ctx.font = `800 15px ${FONT_FAMILY}`;
-      ctx.fillText(`${daily.name}（${daily.grade} · ${daily.heightM}m）`, padX + 12, curY + 39);
-      ctx.fillStyle = SLATE_TEXT;
-      ctx.font = `500 11px ${FONT_FAMILY}`;
-      ctx.fillText('点击直接挑战今日随机岩壁', padX + 12, curY + 58);
-
-      if (curY + dailyH >= contentTop && curY <= contentBottom) {
-        this.addHit('daily-route', padX + 2, curY, contentW - 4, dailyH, () => {
-          this.startRouteWithArt(engine, daily);
-        });
-      }
-      curY += dailyH + 10;
-
-      // All 11 Real-World Alpine Routes
-      for (const route of ROUTES) {
-        const cardH = 74;
-        const selected = engine.selectedRouteId === route.id;
-        const completed = engine.completedRoutes.has(route.id);
-        const bestStyle = engine.bestStyles[route.id];
-        const isFreeSoloDone = engine.freeSoloRoutes.has(route.id);
-
-        if (curY + cardH >= contentTop - 10 && curY <= contentBottom + 10) {
-          drawPanel(ctx, padX + 2, curY, contentW - 4, cardH, {
-            fill: selected ? '#FFFBEB' : PAPER,
-            stroke: selected ? AMBER_DARK : INK,
-            lineWidth: selected ? 2.4 : 1.3,
-            radius: 8,
-          });
-
-          // Left tier accent strip
-          ctx.fillStyle = selected ? AMBER : completed ? EMERALD : '#94A3B8';
-          ctx.fillRect(padX + 4, curY + 8, 4, cardH - 16);
-
-          ctx.textAlign = 'left';
-          ctx.fillStyle = INK;
-          ctx.font = `700 14px ${FONT_FAMILY}`;
-          ctx.fillText(`T${route.tier} ${route.name}`, padX + 16, curY + 21);
-
-          ctx.fillStyle = SLATE_TEXT;
-          ctx.font = `500 11px ${FONT_FAMILY}`;
-          ctx.fillText(
-            `${route.location ?? ''} · ${route.subtitle}`,
-            padX + 16,
-            curY + 41,
-            contentW - 108
-          );
-
-          const statusTag = completed
-            ? `${bestStyle === 'onsight' ? '盲攀' : bestStyle === 'redpoint' ? '零坠落' : '已登顶'}${isFreeSoloDone ? ' · 徒手' : ''}`
-            : route.tier >= 9
-              ? '大师突发天气'
-              : route.tier >= 5
-                ? '支持路书读线'
-                : '新手友好';
-          ctx.fillStyle = completed ? EMERALD : SLATE_TEXT;
-          ctx.font = `600 11px ${FONT_FAMILY}`;
-          ctx.fillText(statusTag, padX + 16, curY + 59);
-
-          // Right grade & altitude column
-          ctx.textAlign = 'right';
-          ctx.fillStyle = selected ? AMBER_DARK : INK;
-          ctx.font = `800 15px ${FONT_FAMILY}`;
-          ctx.fillText(route.grade, padX + contentW - 14, curY + 24);
-          ctx.fillStyle = SLATE_TEXT;
-          ctx.font = `600 11px ${FONT_FAMILY}`;
-          ctx.fillText(`${route.heightM}m`, padX + contentW - 14, curY + 46);
-
-          this.addHit(`route-${route.id}`, padX + 2, curY, contentW - 4, cardH, () => {
-            engine.setSelectedRouteId(route.id);
-          });
-        }
-        curY += cardH + 8;
-      }
-    } else if (this.titleTab === 'manual') {
-      const sections: { title: string; body: string }[] = [
-        {
-          title: '1. 四肢直拖与重心移动',
-          body: '按住角色手脚关节拖向岩点即可抓握，松手落位；按住腰部橙色重心环拖动可移动重心、顶髋增距或应对侧拉/反扣点，双击重心环一键回中。',
-        },
-        {
-          title: '2. 重叠优先与底部精准选点条',
-          body: '多肢体交叠时系统优先选中悬空肢体；若点选拥挤，可直接点击底部「左/右手 · 重心 · 左/右脚」按钮精确锁定目标再拖动或双击松开。',
-        },
-        {
-          title: '3. 2点保护与腾空跃抓 (Dyno)',
-          body: '仅剩 2 个支点时拖动不会意外松脱，拖到新点再放手即可安全换手。拖手对准更高岩点悬停蓄满松手可发力跃抓，踩绿蹬跃点可增距。',
-        },
-        {
-          title: '4. 岩钉保护、镁粉与甩臂回耐',
-          body: '攀爬前打入岩钉可在冲坠时拉停缓冲（靠近可点回收）；湿滑或冰面抓握前涂抹镁粉防滑；三点稳固时点击「甩臂」快速恢复手臂耐力。',
-        },
-        {
-          title: '5. 路书读线与复盘系统',
-          body: '中级及以上路线支持「路书」：开攀前浏览岩壁并依次点选岩点规划路线，沿路书推进享节律减耗；坠落后可复盘红点坠落热区并存档改线。',
-        },
-      ];
-      for (const sec of sections) {
-        const cardH = 98;
-        drawPanel(ctx, padX + 2, curY, contentW - 4, cardH, { fill: PAPER, radius: 8 });
-        ctx.textAlign = 'left';
-        ctx.fillStyle = AMBER_DARK;
-        ctx.font = `700 13px ${FONT_FAMILY}`;
-        ctx.fillText(sec.title, padX + 12, curY + 20);
-        ctx.fillStyle = INK;
-        ctx.font = `500 12px ${FONT_FAMILY}`;
-        drawWrappedText(ctx, sec.body, padX + 12, curY + 40, contentW - 28, 17, 3);
-        curY += cardH + 8;
-      }
-    } else if (this.titleTab === 'gear') {
-      // Loadout section
-      ctx.textAlign = 'left';
-      ctx.fillStyle = '#FEF3C7';
-      ctx.font = `700 13px ${FONT_FAMILY}`;
-      ctx.fillText('负重与保护策略', padX + 4, curY + 12);
-      curY += 26;
-
-      for (const lo of LOADOUT_OPTIONS) {
-        const cardH = 62;
-        const selected = engine.selectedLoadout === lo.id;
-        drawPanel(ctx, padX + 2, curY, contentW - 4, cardH, {
-          fill: selected ? '#FFFBEB' : PAPER,
-          stroke: selected ? AMBER_DARK : INK,
-          lineWidth: selected ? 2.2 : 1.3,
-          radius: 8,
-        });
-        ctx.textAlign = 'left';
-        ctx.fillStyle = lo.id === 'free-solo' ? CRIMSON : INK;
-        ctx.font = `700 14px ${FONT_FAMILY}`;
-        ctx.fillText(lo.label, padX + 14, curY + 22);
-        ctx.fillStyle = SLATE_TEXT;
-        ctx.font = `500 11px ${FONT_FAMILY}`;
-        ctx.fillText(lo.subtitle, padX + 14, curY + 43, contentW - 36);
-        this.addHit(`loadout-${lo.id}`, padX + 2, curY, contentW - 4, cardH, () => {
-          engine.setSelectedLoadout(lo.id as LoadoutId);
-        });
-        curY += cardH + 8;
-      }
-
-      // Gender & Skin section
-      curY += 6;
-      ctx.textAlign = 'left';
-      ctx.fillStyle = '#FEF3C7';
-      ctx.font = `700 13px ${FONT_FAMILY}`;
-      ctx.fillText('攀登者形象与涂装', padX + 4, curY + 12);
-      curY += 26;
-
-      const halfW = (contentW - 12) / 2;
-      this.renderButton(
-        ctx,
-        'gender-male',
-        padX + 2,
-        curY,
-        halfW,
-        44,
-        '男攀登者',
-        () => engine.setClimberGender('male'),
-        { fill: engine.climberGender === 'male' ? AMBER : PAPER, bold: engine.climberGender === 'male' }
-      );
-      this.renderButton(
-        ctx,
-        'gender-female',
-        padX + 10 + halfW,
-        curY,
-        halfW,
-        44,
-        '女攀登者',
-        () => engine.setClimberGender('female'),
-        { fill: engine.climberGender === 'female' ? AMBER : PAPER, bold: engine.climberGender === 'female' }
-      );
-      curY += 54;
-
-      for (const skin of CLIMBER_SKINS) {
-        const cardH = 58;
-        const selected = engine.selectedSkin === skin.id;
-        drawPanel(ctx, padX + 2, curY, contentW - 4, cardH, {
-          fill: selected ? '#FFFBEB' : PAPER,
-          stroke: selected ? AMBER_DARK : INK,
-          lineWidth: selected ? 2.2 : 1.3,
-          radius: 8,
-        });
-        // Color swatch
-        ctx.fillStyle = skin.jacket;
-        ctx.fillRect(padX + 14, curY + 14, 24, 30);
-        ctx.strokeStyle = INK;
-        ctx.lineWidth = 1.2;
-        ctx.strokeRect(padX + 14, curY + 14, 24, 30);
-        ctx.textAlign = 'left';
-        ctx.fillStyle = INK;
-        ctx.font = `700 14px ${FONT_FAMILY}`;
-        ctx.fillText(`${skin.name} · ${skin.tag}`, padX + 48, curY + 21);
-        ctx.fillStyle = SLATE_TEXT;
-        ctx.font = `500 11px ${FONT_FAMILY}`;
-        ctx.fillText(skin.subtitle, padX + 48, curY + 41, contentW - 64);
-        this.addHit(`skin-${skin.id}`, padX + 2, curY, contentW - 4, cardH, () => {
-          engine.setSelectedSkin(skin.id);
-        });
-        curY += cardH + 8;
-      }
+    // Title Row
+    const padInner = 12;
+    const titleLogoUrl = AssetRegistry.getUiAssetPath('titleLogo');
+    const titleLogoImg = getWeChatUiImage(titleLogoUrl);
+    if (titleLogoImg) {
+      drawContainImage(ctx, titleLogoImg, shellX + padInner, shellY + 8, 148, 26);
     } else {
-      // Profile Tab
-      drawPanel(ctx, padX + 2, curY, contentW - 4, 86, { fill: PAPER, radius: 8 });
       ctx.textAlign = 'left';
-      ctx.fillStyle = SLATE_TEXT;
-      ctx.font = `600 11px ${FONT_FAMILY}`;
-      ctx.fillText('攀登者代号', padX + 14, curY + 20);
       ctx.fillStyle = INK;
-      ctx.font = `800 18px ${FONT_FAMILY}`;
-      ctx.fillText(engine.displayClimberName, padX + 14, curY + 46);
-      ctx.fillStyle = SLATE_TEXT;
-      ctx.font = `500 11px ${FONT_FAMILY}`;
-      ctx.fillText(
-        `已解锁徽章 ${engine.completedRoutes.size}/${BADGES.length} · 徒手完攀 ${engine.freeSoloRoutes.size}`,
-        padX + 14,
-        curY + 69
-      );
-      this.renderButton(
-        ctx,
-        'edit-name',
-        padX + contentW - 92,
-        curY + 20,
-        78,
-        40,
-        '改名',
-        () => {
-          promptWeChatNickname(engine.displayClimberName, (nextName) => {
-            engine.setClimberName(nextName);
-          });
-        },
-        { fill: AMBER, fontSize: 12, bold: true }
-      );
-      curY += 96;
-
-      // Badges list
-      for (const badge of BADGES) {
-        const unlocked = engine.completedRoutes.has(badge.id);
-        const cardH = 56;
-        drawPanel(ctx, padX + 2, curY, contentW - 4, cardH, {
-          fill: unlocked ? '#FFFBEB' : PAPER_ALT,
-          stroke: unlocked ? AMBER_DARK : '#94A3B8',
-          radius: 8,
-        });
-        ctx.textAlign = 'left';
-        ctx.fillStyle = unlocked ? INK : '#64748B';
-        ctx.font = `700 13px ${FONT_FAMILY}`;
-        ctx.fillText(
-          `${unlocked ? '★ ' : '○ '}${badge.title}（${badge.grade}）`,
-          padX + 14,
-          curY + 20
-        );
-        ctx.fillStyle = unlocked ? AMBER_DARK : '#64748B';
-        ctx.font = `500 11px ${FONT_FAMILY}`;
-        ctx.fillText(
-          `${badge.routeName} · ${badge.heightM}m · ${badge.subtitle}`,
-          padX + 14,
-          curY + 40,
-          contentW - 28
-        );
-        curY += cardH + 7;
-      }
+      ctx.font = `800 19px ${FONT_FAMILY}`;
+      ctx.fillText('野外攀岩模拟器', shellX + padInner, shellY + 22);
     }
 
-    const totalContentHeight = curY - startY + 12;
-    this.scrollMax = Math.max(0, totalContentHeight - contentH);
-    this.scrollY = Math.max(0, Math.min(this.scrollMax, this.scrollY));
-    ctx.restore();
-
-    // Sticky Bottom Start Climb CTA
-    const selectedRoute = ROUTES.find((r) => r.id === engine.selectedRouteId) ?? ROUTES[4];
-    const ctaY = h - bottomSafe - ctaBarH;
-    drawPanel(ctx, padX, ctaY, contentW, ctaBarH, {
-      fill: 'rgba(20, 24, 32, 0.9)',
-      stroke: AMBER,
-      lineWidth: 1.5,
-      radius: 10,
-    });
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#FEF3C7';
-    ctx.font = `700 14px ${FONT_FAMILY}`;
-    ctx.fillText(`${selectedRoute.name}（${selectedRoute.grade}）`, padX + 14, ctaY + 23);
-    ctx.fillStyle = '#CBD5E1';
-    ctx.font = `500 11px ${FONT_FAMILY}`;
-    const loLabel =
-      LOADOUT_OPTIONS.find((l) => l.id === engine.selectedLoadout)?.label ?? '均衡攀登';
-    ctx.fillText(`${selectedRoute.heightM}m · ${loLabel}`, padX + 14, ctaY + 44);
-
-    this.renderButton(
-      ctx,
-      'cta-start',
-      padX + contentW - 122,
-      ctaY + 10,
-      110,
-      44,
-      '开始攀登',
-      () => this.startRouteWithArt(engine, selectedRoute),
-      { fill: AMBER, textColor: INK, fontSize: 15, bold: true, radius: 7 }
+    ctx.textAlign = 'right';
+    ctx.fillStyle = SLATE_TEXT;
+    ctx.font = `600 11px ${MONO_FAMILY}`;
+    ctx.fillText(
+      `完攀 ${engine.completedRoutes.size}/${ROUTES.length}`,
+      shellX + shellW - padInner,
+      shellY + 22
     );
+
+    // 4-Tab Segmented Nav Bar (1:1 with TitleOverlay.tsx)
+    const navX = shellX + padInner;
+    const navY = shellY + 40;
+    const navW = shellW - padInner * 2;
+    const navH = 34;
+    drawBox(ctx, navX, navY, navW, navH, {
+      fill: '#E4DFD3',
+      stroke: 'rgba(20, 24, 32, 0.25)',
+      lineWidth: 1,
+    });
+
+    const tabs: { id: HubTab; label: string; icon: WxIconName }[] = [
+      { id: 'routes', label: '线路选择', icon: 'compass' },
+      { id: 'gear', label: '装备配装', icon: 'backpack' },
+      { id: 'character', label: '角色设定', icon: 'user' },
+      { id: 'badges', label: '成就徽章', icon: 'medal' },
+    ];
+    const tabGap = 3;
+    const tabW = (navW - 6 - tabGap * 3) / 4;
+    tabs.forEach((tab, idx) => {
+      const tx = navX + 3 + idx * (tabW + tabGap);
+      const ty = navY + 3;
+      const th = navH - 6;
+      const active = this.activeTab === tab.id;
+      if (active) {
+        ctx.fillStyle = INK;
+        ctx.fillRect(tx, ty, tabW, th);
+      }
+      const fg = active ? PAPER : '#334155';
+      const iconSize = 11;
+      ctx.font = `${active ? '700' : '600'} 11px ${FONT_FAMILY}`;
+      const textW = ctx.measureText(tab.label).width;
+      const totalW = iconSize + 4 + textW;
+      const startX = tx + (tabW - totalW) * 0.5;
+      drawWxIcon(ctx, tab.icon, startX + iconSize * 0.5, ty + th * 0.5, iconSize, fg);
+      ctx.textAlign = 'left';
+      ctx.fillStyle = fg;
+      ctx.fillText(tab.label, startX + iconSize + 4, ty + th * 0.5 + 0.5);
+
+      if (!this.detailRoute) {
+        this.addHit(`hub-tab-${tab.id}`, tx, ty, tabW, th, () => {
+          if (this.activeTab !== tab.id) {
+            this.activeTab = tab.id;
+            this.mainScroll.y = 0;
+            this.mainScroll.velocity = 0;
+          }
+        });
+      }
+    });
+
+    // Workspace Scroll Area
+    const workX = shellX + 2;
+    const workY = shellY + headerH + 2;
+    const workW = shellW - 4;
+    const workH = shellH - headerH - 4;
+    this.mainScroll.rect = { x: workX, y: workY, w: workW, h: workH };
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(workX, workY, workW, workH);
+    ctx.clip();
+
+    const innerX = workX + 10;
+    const innerW = workW - 20;
+    let curY = workY + 10 - this.mainScroll.y;
+    const startY = curY;
+
+    if (this.activeTab === 'routes') {
+      curY = this.renderRoutesTab(ctx, engine, innerX, curY, innerW, workY, workY + workH);
+    } else if (this.activeTab === 'gear') {
+      curY = this.renderGearTab(ctx, engine, innerX, curY, innerW, workY, workY + workH);
+    } else if (this.activeTab === 'character') {
+      curY = this.renderCharacterTab(ctx, engine, innerX, curY, innerW, workH - 20, workY, workY + workH);
+    } else {
+      curY = this.renderBadgesTab(ctx, engine, innerX, curY, innerW, workY, workY + workH);
+    }
+
+    const totalH = curY - startY + 14;
+    this.mainScroll.max = Math.max(0, totalH - workH);
+    this.mainScroll.y = Math.max(0, Math.min(this.mainScroll.max, this.mainScroll.y));
+
+    ctx.restore();
+    this.drawScrollbar(ctx, this.mainScroll);
   }
 
-  // ==================== 2. INTRO STILLNESS OVERLAY ====================
+  private renderRoutesTab(
+    ctx: CanvasRenderingContext2D,
+    engine: ClimbingEngine,
+    x: number,
+    curY: number,
+    w: number,
+    clipTop: number,
+    clipBottom: number
+  ): number {
+    const activeLoadout =
+      LOADOUT_OPTIONS.find((l) => l.id === engine.selectedLoadout) ?? LOADOUT_OPTIONS[1];
+    const isFreeSolo = !!activeLoadout.noProtection;
+    const genderLabel = engine.climberGender === 'female' ? '女' : '男';
 
-  private renderIntroOverlay(
+    // 1. Tier Filter Bar (全部 / 启蒙·初级 / 中级·高级 / 大师绝巅)
+    const filterH = 34;
+    ctx.fillStyle = '#E7E2D6';
+    ctx.fillRect(x, curY, w, filterH);
+    const fGap = 3;
+    const fW = (w - 6 - fGap * 3) / 4;
+    TIER_FILTERS.forEach((f, idx) => {
+      const fx = x + 3 + idx * (fW + fGap);
+      const fy = curY + 3;
+      const fh = filterH - 6;
+      const active = this.tierFilter === f.id;
+      if (active) {
+        ctx.fillStyle = '#FFFFFF';
+        ctx.fillRect(fx, fy, fW, fh);
+      }
+      ctx.textAlign = 'center';
+      ctx.fillStyle = active ? INK : SLATE_TEXT;
+      ctx.font = `${active ? '700' : '500'} 11px ${FONT_FAMILY}`;
+      ctx.fillText(f.label, fx + fW * 0.5, fy + fh * 0.5 + 0.5);
+      if (!this.detailRoute) {
+        this.addClippedHit(`filter-${f.id}`, fx, fy, fW, fh, clipTop, clipBottom, () => {
+          this.tierFilter = f.id;
+          this.mainScroll.y = 0;
+          this.mainScroll.velocity = 0;
+        });
+      }
+    });
+    curY += filterH + 8;
+
+    // 2. Expedition Identity Quick Strip
+    ctx.textAlign = 'left';
+    ctx.fillStyle = SLATE_TEXT;
+    ctx.font = `500 11px ${FONT_FAMILY}`;
+    const summaryText = `当前出征：${engine.displayClimberName}（${genderLabel}）· ${activeLoadout.label}`;
+    ctx.fillText(truncateText(ctx, summaryText, w - 82), x + 2, curY + 10);
+
+    // Quick links: 配装 / 角色
+    ctx.textAlign = 'right';
+    ctx.fillStyle = ORANGE;
+    ctx.font = `700 11px ${FONT_FAMILY}`;
+    ctx.fillText('配装', x + w - 42, curY + 10);
+    ctx.fillStyle = '#94A3B8';
+    ctx.fillText('/', x + w - 32, curY + 10);
+    ctx.fillStyle = INK;
+    ctx.fillText('角色', x + w - 2, curY + 10);
+    if (!this.detailRoute) {
+      this.addClippedHit('quick-gear', x + w - 74, curY - 4, 36, 28, clipTop, clipBottom, () => {
+        this.activeTab = 'gear';
+        this.mainScroll.y = 0;
+      });
+      this.addClippedHit('quick-char', x + w - 34, curY - 4, 36, 28, clipTop, clipBottom, () => {
+        this.activeTab = 'character';
+        this.mainScroll.y = 0;
+      });
+    }
+    curY += 24;
+
+    // 3. Daily Challenge Single-Row Featured Card (opens Route Detail Modal)
+    const daily = engine.dailyRoute;
+    const dailyDone = !!(daily.dailyDateKey && engine.dailyCompleted.has(daily.dailyDateKey));
+    const dailyH = 68;
+    if (curY + dailyH >= clipTop - 10 && curY <= clipBottom + 10) {
+      drawBox(ctx, x, curY, w, dailyH, {
+        fill: '#FEF3C7',
+        stroke: INK,
+        lineWidth: 2,
+        shadowOffset: 3,
+      });
+
+      const dailyBannerImg = getWeChatUiImage(AssetRegistry.getUiAssetPath('dailyBanner'));
+      if (dailyBannerImg) {
+        ctx.save();
+        ctx.globalAlpha = 0.24;
+        drawCoverImage(ctx, dailyBannerImg, x + 2, curY + 2, w - 4, dailyH - 4, 0.5);
+        ctx.restore();
+      }
+
+      // Left Emblem Box
+      drawBox(ctx, x + 10, curY + 14, 40, 40, {
+        fill: '#FDE68A',
+        stroke: 'rgba(20, 24, 32, 0.3)',
+        lineWidth: 1,
+      });
+      const dailyEmblemImg = getWeChatUiImage(AssetRegistry.getUiAssetPath('dailyEmblem'));
+      if (dailyEmblemImg) {
+        drawContainImage(ctx, dailyEmblemImg, x + 12, curY + 16, 36, 36);
+      } else {
+        drawWxIcon(ctx, 'calendar', x + 30, curY + 34, 18, '#92400E');
+      }
+
+      ctx.textAlign = 'left';
+      ctx.fillStyle = INK;
+      ctx.font = `700 14px ${FONT_FAMILY}`;
+      ctx.fillText(
+        truncateText(ctx, formatDailyDisplayName(daily), w - 134),
+        x + 60,
+        curY + 24
+      );
+      ctx.fillStyle = '#78350F';
+      ctx.font = `600 11px ${MONO_FAMILY}`;
+      ctx.fillText(
+        `难度 ${daily.grade} · ${daily.heightM}m · ${daily.dailyDateKey ?? '每日限定'}`,
+        x + 60,
+        curY + 46,
+        w - 134
+      );
+
+      ctx.textAlign = 'right';
+      ctx.fillStyle = dailyDone ? EMERALD : '#92400E';
+      ctx.font = `700 11px ${FONT_FAMILY}`;
+      ctx.fillText(dailyDone ? '已完攀 ✓' : '查看详情', x + w - 24, curY + 34);
+      drawWxIcon(ctx, 'chevronRight', x + w - 14, curY + 34, 12, INK);
+
+      if (!this.detailRoute) {
+        this.addClippedHit('daily-detail', x, curY, w, dailyH, clipTop, clipBottom, () => {
+          this.openRouteDetail(engine, daily);
+        });
+      }
+    }
+    curY += dailyH + 10;
+
+    // 4. Filtered Real-World Alpine Route Rows (with 11 bespoke medallions)
+    const filtered = ROUTES.filter((r) => matchesTierFilter(r, this.tierFilter));
+    for (const route of filtered) {
+      const rowH = 78;
+      if (curY + rowH >= clipTop - 16 && curY <= clipBottom + 16) {
+        const isLastSelected = route.id === engine.selectedRouteId;
+        const isDone = engine.completedRoutes.has(route.id);
+        const isSoloCleared = engine.freeSoloRoutes.has(route.id);
+        const style = engine.bestStyles[route.id];
+        const routeBadge = this.badgeById.get(route.id);
+
+        drawBox(ctx, x, curY, w, rowH, {
+          fill: isLastSelected ? '#FFFFFF' : '#EDE9DF',
+          stroke: isLastSelected ? INK : 'rgba(20, 24, 32, 0.28)',
+          lineWidth: isLastSelected ? 2 : 1.5,
+          shadowOffset: isLastSelected ? 3 : 0,
+        });
+
+        // Tier index (01..11)
+        ctx.textAlign = 'center';
+        ctx.fillStyle = SLATE_MUTED;
+        ctx.font = `700 11px ${MONO_FAMILY}`;
+        ctx.fillText(String(route.tier).padStart(2, '0'), x + 16, curY + rowH * 0.5);
+
+        // Bespoke Route Medallion (42x42)
+        if (routeBadge) {
+          drawRouteMedallionCanvas(ctx, routeBadge, x + 28, curY + 18, 42, {
+            unlocked: isDone,
+            bestStyle: style,
+            isFreeSoloCleared: isSoloCleared,
+          });
+        }
+
+        // Route Identity & Metadata (Zero-Pill clean text separated by ·)
+        const textX = x + 78;
+        const maxTextW = w - 152;
+        ctx.textAlign = 'left';
+        ctx.fillStyle = INK;
+        ctx.font = `700 15px ${FONT_FAMILY}`;
+        ctx.fillText(truncateText(ctx, route.name, maxTextW), textX, curY + 23);
+
+        ctx.font = `700 11px ${MONO_FAMILY}`;
+        ctx.fillStyle = ORANGE;
+        const gradeStr = route.grade;
+        ctx.fillText(gradeStr, textX, curY + 43);
+        const gW = ctx.measureText(gradeStr).width;
+        ctx.fillStyle = INK;
+        ctx.font = `600 11px ${MONO_FAMILY}`;
+        const meta1 = ` · ${route.heightM}m · ${route.tierLabel}`;
+        ctx.fillText(truncateText(ctx, meta1, Math.max(40, maxTextW - gW)), textX + gW, curY + 43);
+
+        // Line 3: Special system cues (路书读线 / 偶发气象事故 / 真实地点)
+        ctx.font = `600 10px ${FONT_FAMILY}`;
+        if (route.tier >= 9) {
+          ctx.fillStyle = CRIMSON;
+          ctx.fillText('含路书读线 · 偶发气象事故', textX, curY + 61, maxTextW);
+        } else if (route.tier >= 5) {
+          ctx.fillStyle = SKY;
+          ctx.fillText(
+            truncateText(ctx, `含路书读线 · ${route.location ?? ''}`, maxTextW),
+            textX,
+            curY + 61
+          );
+        } else {
+          ctx.fillStyle = SLATE_MUTED;
+          ctx.fillText(
+            truncateText(ctx, route.location ?? route.subtitle, maxTextW),
+            textX,
+            curY + 61
+          );
+        }
+
+        // Right Status & Chevron
+        const statusLabel = isSoloCleared
+          ? '徒手 SSS'
+          : style === 'onsight'
+            ? '盲攀 ★'
+            : style === 'redpoint'
+              ? '红点 ◆'
+              : isDone
+                ? '已完攀 ✓'
+                : '查看详情';
+        const statusColor = isSoloCleared
+          ? AMBER_DARK
+          : style === 'onsight'
+            ? '#B45309'
+            : style === 'redpoint'
+              ? ORANGE
+              : isDone
+                ? EMERALD
+                : SLATE_MUTED;
+        ctx.textAlign = 'right';
+        ctx.fillStyle = statusColor;
+        ctx.font = `${isDone ? '700' : '600'} 11px ${FONT_FAMILY}`;
+        ctx.fillText(statusLabel, x + w - 22, curY + rowH * 0.5);
+        drawWxIcon(ctx, 'chevronRight', x + w - 12, curY + rowH * 0.5, 12, SLATE_TEXT);
+
+        if (!this.detailRoute) {
+          this.addClippedHit(`route-row-${route.id}`, x, curY, w, rowH, clipTop, clipBottom, () => {
+            this.openRouteDetail(engine, route);
+          });
+        }
+      }
+      curY += rowH + 8;
+    }
+
+    return curY;
+  }
+
+  private renderGearTab(
+    ctx: CanvasRenderingContext2D,
+    engine: ClimbingEngine,
+    x: number,
+    curY: number,
+    w: number,
+    clipTop: number,
+    clipBottom: number
+  ): number {
+    const activeSkin =
+      CLIMBER_SKINS.find((s) => s.id === engine.selectedSkin) ?? CLIMBER_SKINS[0];
+    const genderLabel = engine.climberGender === 'female' ? '女' : '男';
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = INK;
+    ctx.font = `700 13px ${FONT_FAMILY}`;
+    ctx.fillText('出征负重配装', x, curY + 10);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = SLATE_MUTED;
+    ctx.font = `500 10px ${FONT_FAMILY}`;
+    ctx.fillText('权衡体力续航与保护数量', x + w, curY + 10);
+    curY += 24;
+
+    for (const opt of LOADOUT_OPTIONS) {
+      const cardH = 88;
+      const active = opt.id === engine.selectedLoadout;
+      if (curY + cardH >= clipTop - 10 && curY <= clipBottom + 10) {
+        drawBox(ctx, x, curY, w, cardH, {
+          fill: active ? (opt.noProtection ? '#FFF7ED' : '#FFFFFF') : PAPER_ALT,
+          stroke: active ? INK : '#CBD5E1',
+          lineWidth: 2,
+          shadowOffset: active ? 3 : 0,
+        });
+
+        const iconUrl = AssetRegistry.getLoadoutIconPath(opt.id);
+        const iconImg = getWeChatUiImage(iconUrl);
+        const textX = iconImg ? x + 56 : x + 12;
+        if (iconImg) {
+          drawContainImage(ctx, iconImg, x + 10, curY + 12, 38, 38);
+        }
+
+        ctx.textAlign = 'left';
+        ctx.fillStyle = opt.noProtection ? CRIMSON : INK;
+        ctx.font = `700 14px ${FONT_FAMILY}`;
+        ctx.fillText(opt.label, textX, curY + 20);
+        if (active) {
+          drawWxIcon(ctx, 'check', x + w - 18, curY + 20, 14, ORANGE);
+        }
+
+        ctx.fillStyle = SLATE_TEXT;
+        ctx.font = `500 11px ${FONT_FAMILY}`;
+        const subLines = measureWrappedLines(ctx, opt.subtitle, w - (textX - x) - 14, 2);
+        drawWrappedLines(ctx, subLines, textX, curY + 38, 15);
+
+        // Divider + stats row
+        ctx.fillStyle = '#E2E8F0';
+        ctx.fillRect(x + 12, curY + 64, w - 24, 1);
+
+        const drainPct = Math.round((opt.drainMult - 1) * 100);
+        const drainText =
+          drainPct === 0
+            ? '标准耗体'
+            : drainPct < 0
+              ? `体力消耗 ${drainPct}%`
+              : `体力消耗 +${drainPct}%`;
+        const gearParts: string[] = [];
+        if (opt.noProtection) {
+          gearParts.push('无岩钉镁粉 · 失败从头开始');
+        } else {
+          if (opt.pitonDelta !== 0) {
+            gearParts.push(`岩钉 ${opt.pitonDelta > 0 ? `+${opt.pitonDelta}` : opt.pitonDelta}`);
+          }
+          if (opt.chalkDelta !== 0) {
+            gearParts.push(`镁粉 ${opt.chalkDelta > 0 ? `+${opt.chalkDelta}` : opt.chalkDelta}`);
+          }
+          if (gearParts.length === 0) gearParts.push('默认补给');
+        }
+
+        ctx.textAlign = 'left';
+        ctx.font = `600 11px ${MONO_FAMILY}`;
+        ctx.fillStyle = drainPct < 0 ? EMERALD : drainPct > 0 ? '#C2410C' : SLATE_TEXT;
+        ctx.fillText(drainText, x + 12, curY + 76);
+        const dw = ctx.measureText(drainText).width;
+        ctx.fillStyle = opt.noProtection ? CRIMSON : SLATE_TEXT;
+        ctx.fillText(` · ${gearParts.join(' / ')}`, x + 12 + dw, curY + 76, w - 24 - dw);
+
+        if (!this.detailRoute) {
+          this.addClippedHit(`gear-lo-${opt.id}`, x, curY, w, cardH, clipTop, clipBottom, () => {
+            engine.setSelectedLoadout(opt.id as LoadoutId);
+          });
+        }
+      }
+      curY += cardH + 10;
+    }
+
+    // Compact Character Identity Summary Bar
+    const sumH = 68;
+    drawBox(ctx, x, curY, w, sumH, {
+      fill: '#FFFFFF',
+      stroke: 'rgba(20, 24, 32, 0.8)',
+      lineWidth: 1.8,
+    });
+    drawSkinMiniPreviewCanvas(ctx, activeSkin, engine.climberGender, x + 8, curY + 8, 44, 50);
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = INK;
+    ctx.font = `700 12px ${FONT_FAMILY}`;
+    ctx.fillText(
+      truncateText(
+        ctx,
+        `${engine.displayClimberName}（${genderLabel}）· ${activeSkin.name}`,
+        w - 146
+      ),
+      x + 56,
+      curY + 25
+    );
+    ctx.fillStyle = SLATE_TEXT;
+    ctx.font = `500 10px ${FONT_FAMILY}`;
+    ctx.fillText(truncateText(ctx, activeSkin.subtitle, w - 146), x + 56, curY + 45);
+
+    const btnW = 78;
+    const btnX = x + w - btnW - 10;
+    const btnY = curY + 17;
+    drawBox(ctx, btnX, btnY, btnW, 34, { fill: PAPER_HEADER, stroke: INK, lineWidth: 1.2 });
+    ctx.textAlign = 'center';
+    ctx.fillStyle = INK;
+    ctx.font = `700 11px ${FONT_FAMILY}`;
+    ctx.fillText('修改角色', btnX + btnW * 0.5, btnY + 17);
+    if (!this.detailRoute) {
+      this.addClippedHit('gear-to-char', btnX, btnY, btnW, 34, clipTop, clipBottom, () => {
+        this.activeTab = 'character';
+        this.mainScroll.y = 0;
+      });
+    }
+
+    return curY + sumH + 8;
+  }
+
+  private renderCharacterTab(
+    ctx: CanvasRenderingContext2D,
+    engine: ClimbingEngine,
+    x: number,
+    curY: number,
+    w: number,
+    availableH: number,
+    clipTop: number,
+    clipBottom: number
+  ): number {
+    const activeSkin =
+      CLIMBER_SKINS.find((s) => s.id === engine.selectedSkin) ?? CLIMBER_SKINS[0];
+    const activeLoadout =
+      LOADOUT_OPTIONS.find((l) => l.id === engine.selectedLoadout) ?? LOADOUT_OPTIONS[1];
+    const isFreeSolo = !!activeLoadout.noProtection;
+    const body = CLIMBER_BODY_PROFILES[engine.climberGender];
+    const genderLabel = engine.climberGender === 'female' ? '女' : '男';
+    const gearKg = LOADOUT_GEAR_WEIGHT_KG[engine.selectedLoadout] ?? '6.8';
+
+    const gap = 8;
+    const leftW = Math.round((w - gap) * 0.57);
+    const rightW = w - gap - leftW;
+    const stageH = Math.max(360, Math.min(430, availableH));
+
+    // ---- Left Hero Blueprint Canvas ----
+    drawBox(ctx, x, curY, leftW, stageH, {
+      fill: PAPER_SOFT,
+      stroke: INK,
+      lineWidth: 2,
+      shadowOffset: 3,
+    });
+
+    const stageBgImg = getWeChatUiImage(AssetRegistry.getUiAssetPath('characterStageBackdrop'));
+    if (stageBgImg) {
+      ctx.save();
+      ctx.globalAlpha = 0.28;
+      drawCoverImage(ctx, stageBgImg, x + 2, curY + 2, leftW - 4, stageH - 4, 0.5);
+      ctx.restore();
+    }
+
+    // Top Center Climber Name & Style
+    ctx.textAlign = 'center';
+    ctx.fillStyle = INK;
+    ctx.font = `800 18px ${FONT_FAMILY}`;
+    ctx.fillText(truncateText(ctx, engine.displayClimberName, leftW - 16), x + leftW * 0.5, curY + 24);
+    ctx.fillStyle = SLATE_TEXT;
+    ctx.font = `600 10px ${FONT_FAMILY}`;
+    ctx.fillText(`${genderLabel} · ${activeSkin.name}`, x + leftW * 0.5, curY + 42);
+
+    // Center Stage Region
+    const figTop = curY + 56;
+    const figH = stageH - 96;
+
+    // Embedded Left Height Dimension Bracket
+    const brX = x + 10;
+    ctx.strokeStyle = 'rgba(20, 24, 32, 0.35)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(brX, figTop + 12);
+    ctx.lineTo(brX + 8, figTop + 12);
+    ctx.moveTo(brX + 4, figTop + 12);
+    ctx.lineTo(brX + 4, figTop + figH - 12);
+    ctx.moveTo(brX, figTop + figH - 12);
+    ctx.lineTo(brX + 8, figTop + figH - 12);
+    ctx.stroke();
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = SLATE_MUTED;
+    ctx.font = `500 9px ${FONT_FAMILY}`;
+    ctx.fillText('身高', brX + 9, figTop + figH * 0.48 - 7);
+    ctx.fillStyle = INK;
+    ctx.font = `800 11px ${MONO_FAMILY}`;
+    ctx.fillText(`${body.heightCm}cm`, brX + 9, figTop + figH * 0.48 + 7);
+
+    // Shoulder-Level Wingspan Dashed Guideline
+    const shY = figTop + figH * 0.31;
+    ctx.save();
+    ctx.setLineDash([4, 3]);
+    ctx.strokeStyle = 'rgba(20, 24, 32, 0.24)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(x + 16, shY);
+    ctx.lineTo(x + leftW - 16, shY);
+    ctx.stroke();
+    ctx.restore();
+
+    // Right Wingspan & Ape Index Readout
+    ctx.textAlign = 'right';
+    ctx.fillStyle = SLATE_MUTED;
+    ctx.font = `500 9px ${FONT_FAMILY}`;
+    ctx.fillText('臂展', x + leftW - 8, figTop + figH * 0.16);
+    ctx.fillStyle = INK;
+    ctx.font = `800 11px ${MONO_FAMILY}`;
+    ctx.fillText(`${body.wingspanCm}cm`, x + leftW - 8, figTop + figH * 0.16 + 13);
+    ctx.fillStyle = ORANGE;
+    ctx.font = `700 10px ${MONO_FAMILY}`;
+    ctx.fillText(body.apeIndexLabel, x + leftW - 8, figTop + figH * 0.16 + 26);
+
+    // Lower-Right Weight / Gear Load Readout
+    ctx.fillStyle = SLATE_MUTED;
+    ctx.font = `500 9px ${FONT_FAMILY}`;
+    ctx.fillText('体重/负重', x + leftW - 8, figTop + figH - 28);
+    ctx.fillStyle = isFreeSolo ? CRIMSON : INK;
+    ctx.font = `700 10px ${MONO_FAMILY}`;
+    ctx.fillText(`${body.weightKg}/${gearKg}kg`, x + leftW - 8, figTop + figH - 14);
+
+    // Dominant Back-Standing Character Illustration (PNG hot-swap or 1:1 vector)
+    drawCharacterBackStandingCanvas(
+      ctx,
+      activeSkin,
+      engine.climberGender,
+      x + 22,
+      figTop + 6,
+      leftW - 44,
+      figH - 12
+    );
+
+    // Dashed architectural baseline + bottom footnote
+    ctx.save();
+    ctx.setLineDash([3, 3]);
+    ctx.strokeStyle = 'rgba(20, 24, 32, 0.16)';
+    ctx.beginPath();
+    ctx.moveTo(x + 12, curY + stageH - 30);
+    ctx.lineTo(x + leftW - 12, curY + stageH - 30);
+    ctx.stroke();
+    ctx.restore();
+
+    ctx.textAlign = 'center';
+    ctx.fillStyle = SLATE_TEXT;
+    ctx.font = `600 10px ${MONO_FAMILY}`;
+    ctx.fillText(
+      `力量体重比 ${body.strengthRatio} · ${activeLoadout.label}`,
+      x + leftW * 0.5,
+      curY + stageH - 14,
+      leftW - 14
+    );
+
+    // ---- Right Control Rail ----
+    const rx = x + leftW + gap;
+    let ry = curY;
+
+    // 1. Name Input + Random Shuffle
+    const nameBoxH = 82;
+    drawBox(ctx, rx, ry, rightW, nameBoxH, { fill: '#FFFFFF', stroke: INK, lineWidth: 2 });
+    ctx.textAlign = 'left';
+    ctx.fillStyle = INK;
+    ctx.font = `700 12px ${FONT_FAMILY}`;
+    ctx.fillText('名称', rx + 8, ry + 16);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = '#94A3B8';
+    ctx.font = `600 10px ${MONO_FAMILY}`;
+    ctx.fillText(`${engine.climberName.length}/12`, rx + rightW - 8, ry + 16);
+
+    const randBtnW = 34;
+    const inputW = rightW - 16 - randBtnW - 4;
+    const inputY = ry + 32;
+    const inputH = 38;
+    drawBox(ctx, rx + 8, inputY, inputW, inputH, { fill: PAPER, stroke: INK, lineWidth: 1.8 });
+    ctx.textAlign = 'left';
+    ctx.fillStyle = INK;
+    ctx.font = `600 12px ${FONT_FAMILY}`;
+    ctx.fillText(truncateText(ctx, engine.displayClimberName, inputW - 12), rx + 14, inputY + 19);
+    if (!this.detailRoute) {
+      this.addClippedHit('char-name-input', rx + 8, inputY, inputW, inputH, clipTop, clipBottom, () => {
+        promptWeChatNickname(engine.displayClimberName, (next) => engine.setClimberName(next));
+      });
+    }
+
+    const randX = rx + 8 + inputW + 4;
+    drawBox(ctx, randX, inputY, randBtnW, inputH, {
+      fill: PAPER_HEADER,
+      stroke: INK,
+      lineWidth: 1.8,
+    });
+    drawWxIcon(ctx, 'shuffle', randX + randBtnW * 0.5, inputY + inputH * 0.5, 14, INK);
+    if (!this.detailRoute) {
+      this.addClippedHit('char-name-random', randX, inputY, randBtnW, inputH, clipTop, clipBottom, () => {
+        const pool = RANDOM_NAMES[engine.climberGender];
+        const idx = pool.indexOf(engine.climberName.trim());
+        engine.setClimberName(pool[(idx + 1) % pool.length]);
+      });
+    }
+    ry += nameBoxH + 8;
+
+    // 2. Gender Toggle
+    const genderBoxH = 82;
+    drawBox(ctx, rx, ry, rightW, genderBoxH, { fill: '#FFFFFF', stroke: INK, lineWidth: 2 });
+    ctx.textAlign = 'left';
+    ctx.fillStyle = INK;
+    ctx.font = `700 12px ${FONT_FAMILY}`;
+    ctx.fillText('性别', rx + 8, ry + 16);
+
+    const gW = (rightW - 20) / 2;
+    const gY = ry + 30;
+    const gH = 42;
+    (['male', 'female'] as const).forEach((gId, idx) => {
+      const gx = rx + 8 + idx * (gW + 4);
+      const active = engine.climberGender === gId;
+      drawBox(ctx, gx, gY, gW, gH, {
+        fill: active ? '#FFF7ED' : PAPER_ALT,
+        stroke: active ? INK : '#CBD5E1',
+        lineWidth: 1.8,
+        shadowOffset: active ? 2 : 0,
+      });
+      ctx.textAlign = 'center';
+      ctx.fillStyle = INK;
+      ctx.font = `700 12px ${FONT_FAMILY}`;
+      ctx.fillText(gId === 'male' ? '男' : '女', gx + gW * 0.5, gY + 15);
+      ctx.fillStyle = SLATE_TEXT;
+      ctx.font = `500 9px ${FONT_FAMILY}`;
+      ctx.fillText(CLIMBER_BODY_PROFILES[gId].contourDesc, gx + gW * 0.5, gY + 31);
+      if (!this.detailRoute) {
+        this.addClippedHit(`char-gender-${gId}`, gx, gY, gW, gH, clipTop, clipBottom, () => {
+          engine.setClimberGender(gId);
+        });
+      }
+    });
+    ry += genderBoxH + 8;
+
+    // 3. Default Outfits (2 Skins) + Quick Link to Loadout
+    const outfitBoxH = Math.max(180, stageH - (ry - curY));
+    drawBox(ctx, rx, ry, rightW, outfitBoxH, { fill: '#FFFFFF', stroke: INK, lineWidth: 2 });
+    ctx.textAlign = 'left';
+    ctx.fillStyle = INK;
+    ctx.font = `700 12px ${FONT_FAMILY}`;
+    ctx.fillText('默认穿搭', rx + 8, ry + 16);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = SLATE_MUTED;
+    ctx.font = `500 10px ${FONT_FAMILY}`;
+    ctx.fillText(`${CLIMBER_SKINS.length} 套`, rx + rightW - 8, ry + 16);
+
+    let sy = ry + 30;
+    for (const skin of CLIMBER_SKINS) {
+      const sH = 48;
+      const active = engine.selectedSkin === skin.id;
+      drawBox(ctx, rx + 8, sy, rightW - 16, sH, {
+        fill: active ? '#FFF7ED' : PAPER_ALT,
+        stroke: active ? INK : '#CBD5E1',
+        lineWidth: 1.6,
+        shadowOffset: active ? 2 : 0,
+      });
+      ctx.fillStyle = skin.jacket;
+      ctx.fillRect(rx + 14, sy + 11, 8, 26);
+      ctx.strokeStyle = INK;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(rx + 14, sy + 11, 8, 26);
+
+      ctx.textAlign = 'left';
+      ctx.fillStyle = INK;
+      ctx.font = `700 12px ${FONT_FAMILY}`;
+      ctx.fillText(truncateText(ctx, skin.name, rightW - 50), rx + 28, sy + 18);
+      ctx.fillStyle = ORANGE;
+      ctx.font = `600 10px ${FONT_FAMILY}`;
+      ctx.fillText(truncateText(ctx, skin.tag, rightW - 44), rx + 28, sy + 34);
+      if (active) {
+        drawWxIcon(ctx, 'check', rx + rightW - 18, sy + 18, 12, ORANGE);
+      }
+      if (!this.detailRoute) {
+        this.addClippedHit(`char-skin-${skin.id}`, rx + 8, sy, rightW - 16, sH, clipTop, clipBottom, () => {
+          engine.setSelectedSkin(skin.id);
+        });
+      }
+      sy += sH + 8;
+    }
+
+    // Bottom quick link: 调整出征负重 >
+    const linkY = ry + outfitBoxH - 32;
+    ctx.fillStyle = 'rgba(20, 24, 32, 0.14)';
+    ctx.fillRect(rx + 8, linkY, rightW - 16, 1);
+    ctx.textAlign = 'left';
+    ctx.fillStyle = SLATE_TEXT;
+    ctx.font = `600 11px ${FONT_FAMILY}`;
+    ctx.fillText('调整出征负重', rx + 8, linkY + 17);
+    drawWxIcon(ctx, 'chevronRight', rx + rightW - 14, linkY + 17, 11, SLATE_TEXT);
+    if (!this.detailRoute) {
+      this.addClippedHit('char-to-gear', rx + 4, linkY, rightW - 8, 30, clipTop, clipBottom, () => {
+        this.activeTab = 'gear';
+        this.mainScroll.y = 0;
+      });
+    }
+
+    return curY + stageH + 8;
+  }
+
+  private renderBadgesTab(
+    ctx: CanvasRenderingContext2D,
+    engine: ClimbingEngine,
+    x: number,
+    curY: number,
+    w: number,
+    clipTop: number,
+    clipBottom: number
+  ): number {
+    const onsightCount = Object.values(engine.bestStyles).filter((s) => s === 'onsight').length;
+    const redpointCount = Object.values(engine.bestStyles).filter((s) => s === 'redpoint').length;
+
+    ctx.textAlign = 'left';
+    ctx.fillStyle = INK;
+    ctx.font = `700 13px ${FONT_FAMILY}`;
+    ctx.fillText(`${engine.displayClimberName} 的山岳纪念徽章墙`, x, curY + 10);
+
+    ctx.fillStyle = SLATE_TEXT;
+    ctx.font = `600 11px ${MONO_FAMILY}`;
+    ctx.fillText(
+      `已点亮 ${engine.completedRoutes.size}/${BADGES.length} · 盲攀 ★ ${onsightCount} · 红点 ◆ ${redpointCount} · 徒手 SSS ${engine.freeSoloRoutes.size}`,
+      x,
+      curY + 28,
+      w
+    );
+    ctx.fillStyle = '#CBD5E1';
+    ctx.fillRect(x, curY + 40, w, 1);
+    curY += 50;
+
+    for (const badge of BADGES) {
+      const cardH = 78;
+      if (curY + cardH >= clipTop - 16 && curY <= clipBottom + 16) {
+        const unlocked = engine.completedRoutes.has(badge.id);
+        const bestStyle = engine.bestStyles[badge.id];
+        const isFreeSoloCleared = engine.freeSoloRoutes.has(badge.id);
+
+        const baseStyle =
+          unlocked && bestStyle === 'onsight'
+            ? '盲攀 ★'
+            : unlocked && bestStyle === 'redpoint'
+              ? '红点 ◆'
+              : unlocked
+                ? '已完攀'
+                : '未解锁';
+        const styleLabel = unlocked && isFreeSoloCleared ? `${baseStyle} · 徒手 SSS` : baseStyle;
+
+        drawBox(ctx, x, curY, w, cardH, {
+          fill: unlocked
+            ? isFreeSoloCleared || bestStyle === 'onsight'
+              ? '#FFFBEB'
+              : '#FFFFFF'
+            : PAPER_ALT,
+          stroke: unlocked ? INK : '#CBD5E1',
+          lineWidth: unlocked ? 2 : 1.5,
+          shadowOffset: unlocked ? 3 : 0,
+        });
+
+        drawRouteMedallionCanvas(ctx, badge, x + 10, curY + 13, 52, {
+          unlocked,
+          bestStyle,
+          isFreeSoloCleared,
+        });
+
+        const tx = x + 72;
+        const maxTw = w - 82;
+        ctx.textAlign = 'left';
+        ctx.fillStyle = unlocked ? INK : SLATE_TEXT;
+        ctx.font = `700 14px ${FONT_FAMILY}`;
+        ctx.fillText(truncateText(ctx, `${badge.title} · ${badge.routeName}`, maxTw - 76), tx, curY + 21);
+
+        ctx.textAlign = 'right';
+        ctx.fillStyle = unlocked
+          ? isFreeSoloCleared || bestStyle === 'onsight'
+            ? AMBER_DARK
+            : bestStyle === 'redpoint'
+              ? ORANGE
+              : EMERALD
+          : SLATE_MUTED;
+        ctx.font = `700 10px ${MONO_FAMILY}`;
+        ctx.fillText(styleLabel, x + w - 10, curY + 21);
+
+        ctx.textAlign = 'left';
+        ctx.fillStyle = ORANGE;
+        ctx.font = `700 11px ${MONO_FAMILY}`;
+        ctx.fillText(badge.grade, tx, curY + 41);
+        const gw = ctx.measureText(badge.grade).width;
+        ctx.fillStyle = SLATE_TEXT;
+        ctx.font = `500 11px ${FONT_FAMILY}`;
+        ctx.fillText(
+          truncateText(
+            ctx,
+            ` · ${badge.tierLabel} · ${badge.heightM}m · ${badge.realName ?? ''}`,
+            Math.max(40, maxTw - gw)
+          ),
+          tx + gw,
+          curY + 41
+        );
+
+        ctx.fillStyle = SLATE_MUTED;
+        ctx.font = `500 10px ${FONT_FAMILY}`;
+        ctx.fillText(
+          truncateText(ctx, badge.emblemMotto ?? badge.subtitle, maxTw),
+          tx,
+          curY + 60
+        );
+      }
+      curY += cardH + 9;
+    }
+
+    return curY;
+  }
+
+  // ==================== 2. ROUTE DETAIL MODAL (1:1 TitleOverlay Detail Modal) ====================
+
+  private renderRouteDetailModal(
+    ctx: CanvasRenderingContext2D,
+    engine: ClimbingEngine,
+    route: RouteConfig,
+    vp: PlatformViewportMetrics
+  ): void {
+    const w = vp.width;
+    const h = vp.height;
+    const topSafe = Math.max(vp.capsuleBottom + 6, vp.safeAreaTop + 10);
+    const bottomSafe = Math.max(vp.safeAreaBottom + 8, 12);
+
+    // Dark scrim
+    ctx.fillStyle = 'rgba(20, 24, 32, 0.78)';
+    ctx.fillRect(0, 0, w, h);
+
+    const modalW = Math.min(w - 20, 440);
+    const modalH = Math.min(h - topSafe - bottomSafe, 640);
+    const mx = (w - modalW) * 0.5;
+    const my = topSafe + (h - topSafe - bottomSafe - modalH) * 0.5;
+
+    drawBox(ctx, mx, my, modalW, modalH, {
+      fill: PAPER,
+      stroke: INK,
+      lineWidth: 2,
+      shadowOffset: 6,
+    });
+
+    // Top Mountain Panorama Banner (Reuses Web 11-route wide painting from artpack_summits!)
+    const bannerH = 132;
+    const bx = mx + 2;
+    const by = my + 2;
+    const bw = modalW - 4;
+
+    const gradFallback = ctx.createLinearGradient(bx, by, bx + bw, by + bannerH);
+    gradFallback.addColorStop(0, '#1E293B');
+    gradFallback.addColorStop(0.55, '#334155');
+    gradFallback.addColorStop(1, '#44403C');
+    ctx.fillStyle = gradFallback;
+    ctx.fillRect(bx, by, bw, bannerH);
+
+    const wideUrl = AssetRegistry.getWideEndingPath(route.palette, route.id);
+    const wideImg = getWeChatUiImage(wideUrl);
+    if (wideImg) {
+      drawCoverImage(ctx, wideImg, bx, by, bw, bannerH, 0.32);
+    } else {
+      drawWxIcon(ctx, 'mountain', bx + bw * 0.5, by + bannerH * 0.42, 30, 'rgba(254, 243, 199, 0.85)');
+    }
+
+    // Measured contrast scrim
+    const scrim = ctx.createLinearGradient(bx, by, bx, by + bannerH);
+    scrim.addColorStop(0, 'rgba(20, 24, 32, 0.08)');
+    scrim.addColorStop(0.55, 'rgba(20, 24, 32, 0.25)');
+    scrim.addColorStop(1, 'rgba(20, 24, 32, 0.86)');
+    ctx.fillStyle = scrim;
+    ctx.fillRect(bx, by, bw, bannerH);
+
+    ctx.fillStyle = INK;
+    ctx.fillRect(mx, by + bannerH, modalW, 2);
+
+    // Close Button (top-right inside banner)
+    const closeSize = 34;
+    const closeX = mx + modalW - closeSize - 10;
+    const closeY = my + 10;
+    drawBox(ctx, closeX, closeY, closeSize, closeSize, {
+      fill: 'rgba(244, 241, 234, 0.95)',
+      stroke: INK,
+      lineWidth: 2,
+      shadowOffset: 2,
+    });
+    drawWxIcon(ctx, 'close', closeX + closeSize * 0.5, closeY + closeSize * 0.5, 14, INK);
+    this.addHit('detail-close', closeX - 4, closeY - 4, closeSize + 8, closeSize + 8, () => {
+      this.detailRoute = null;
+    });
+
+    // Banner bottom title & medallion
+    const detailBadge = !route.isDailyChallenge ? this.badgeById.get(route.id) ?? null : null;
+    const titleMaxW = detailBadge ? bw - 80 : bw - 24;
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#FDE68A';
+    ctx.font = `600 10px ${MONO_FAMILY}`;
+    const kicker = route.isDailyChallenge
+      ? `今日神山${route.dailyDateKey ? ` · ${route.dailyDateKey}` : ''} · 难度 ${route.grade} · ${route.heightM}m`
+      : `第 ${String(route.tier).padStart(2, '0')} 阶 · ${route.tierLabel} · 难度 ${route.grade} · ${route.heightM}m`;
+    ctx.fillText(truncateText(ctx, kicker, titleMaxW), mx + 14, by + bannerH - 42);
+
+    ctx.fillStyle = '#FFFFFF';
+    ctx.font = `800 21px ${FONT_FAMILY}`;
+    ctx.fillText(truncateText(ctx, route.name, titleMaxW), mx + 14, by + bannerH - 18);
+
+    if (detailBadge) {
+      drawRouteMedallionCanvas(ctx, detailBadge, mx + modalW - 60, by + bannerH - 56, 46, {
+        unlocked: engine.completedRoutes.has(route.id),
+        bestStyle: engine.bestStyles[route.id],
+        isFreeSoloCleared: engine.freeSoloRoutes.has(route.id),
+      });
+    }
+
+    // Sticky CTA Footer
+    const footerH = 66;
+    const footerY = my + modalH - footerH;
+    const activeLoadout =
+      LOADOUT_OPTIONS.find((l) => l.id === engine.selectedLoadout) ?? LOADOUT_OPTIONS[1];
+    const isFreeSolo = !!activeLoadout.noProtection;
+
+    // Scrollable Dossier Content
+    const bodyX = mx + 2;
+    const bodyY = by + bannerH + 2;
+    const bodyW = modalW - 4;
+    const bodyH = Math.max(120, footerY - bodyY);
+    this.modalScroll.rect = { x: bodyX, y: bodyY, w: bodyW, h: bodyH };
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(bodyX, bodyY, bodyW, bodyH);
+    ctx.clip();
+
+    const padX = 14;
+    const cx = bodyX + padX;
+    const cw = bodyW - padX * 2;
+    let cy = bodyY + 14 - this.modalScroll.y;
+    const startY = cy;
+
+    // Real-world origin + best record
+    const origin =
+      [route.realName, route.location].filter(Boolean).join(' · ') || '每日随机生成真实地形';
+    ctx.textAlign = 'left';
+    ctx.fillStyle = SLATE_TEXT;
+    ctx.font = `500 11px ${FONT_FAMILY}`;
+    ctx.fillText(truncateText(ctx, origin, cw * 0.56), cx, cy + 6);
+
+    const bestRecord = route.isDailyChallenge
+      ? route.dailyDateKey && engine.dailyCompleted.has(route.dailyDateKey)
+        ? { text: '今日已完攀 ✓', color: EMERALD }
+        : { text: '今日尚未挑战', color: AMBER_DARK }
+      : engine.freeSoloRoutes.has(route.id)
+        ? { text: '最佳：徒手 SSS', color: AMBER_DARK }
+        : engine.bestStyles[route.id] === 'onsight'
+          ? { text: '最佳：盲攀零坠落 ★', color: '#B45309' }
+          : engine.bestStyles[route.id] === 'redpoint'
+            ? { text: '最佳：红点零坠落 ◆', color: ORANGE }
+            : engine.completedRoutes.has(route.id)
+              ? { text: '已完攀登顶 ✓', color: EMERALD }
+              : { text: '尚未登顶', color: SLATE_MUTED };
+    ctx.textAlign = 'right';
+    ctx.fillStyle = bestRecord.color;
+    ctx.font = `700 11px ${MONO_FAMILY}`;
+    ctx.fillText(bestRecord.text, cx + cw, cy + 6);
+
+    ctx.fillStyle = 'rgba(20, 24, 32, 0.14)';
+    ctx.fillRect(cx, cy + 19, cw, 1);
+    cy += 28;
+
+    // Description
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#1E293B';
+    ctx.font = `500 12px ${FONT_FAMILY}`;
+    const descLines = measureWrappedLines(ctx, route.description, cw, 5);
+    cy = drawWrappedLines(ctx, descLines, cx, cy + 6, 18) + 8;
+
+    // Special Notices
+    const drawNotice = (bg: string, border: string, titleColor: string, textColor: string, text: string) => {
+      ctx.font = `500 11px ${FONT_FAMILY}`;
+      const lines = measureWrappedLines(ctx, text, cw - 18, 3);
+      const nh = lines.length * 16 + 14;
+      drawBox(ctx, cx, cy, cw, nh, { fill: bg, stroke: border, lineWidth: 1 });
+      ctx.textAlign = 'left';
+      ctx.fillStyle = textColor;
+      drawWrappedLines(ctx, lines, cx + 9, cy + 14, 16);
+      void titleColor;
+      cy += nh + 8;
+    };
+
+    if (route.tier >= 5) {
+      drawNotice(
+        'rgba(240, 249, 255, 0.9)',
+        '#7DD3FC',
+        '#0C4A6E',
+        '#0C4A6E',
+        '路书读线系统：开攀前自动进入读线观察，支持提前标记路线、存档与复盘改线。'
+      );
+    }
+    if (route.tier >= 9) {
+      drawNotice(
+        'rgba(254, 242, 242, 0.92)',
+        '#FCA5A5',
+        '#991B1B',
+        '#7F1D1D',
+        '大师级偶发气象事故：攀登途中将随机遭遇突发强横风、落冰与白毛风，注意预警抗风。'
+      );
+    }
+    if (isFreeSolo) {
+      drawNotice(
+        '#FEF2F2',
+        '#F87171',
+        CRIMSON,
+        '#7F1D1D',
+        '徒手独攀已启用：体力消耗 -50%，无岩钉/镁粉与休息台存档（失手重来），登顶直评 SSS。'
+      );
+    }
+
+    // Telemetry 3-Row Strip
+    const effPitons = isFreeSolo ? 0 : Math.max(1, route.pitons + activeLoadout.pitonDelta);
+    const effChalk = isFreeSolo ? 0 : Math.max(1, route.chalkUses + activeLoadout.chalkDelta);
+    const weatherSummary = Array.from(new Set(route.weatherStages.map((s) => s.label))).join(' → ');
+    const activeSkin =
+      CLIMBER_SKINS.find((s) => s.id === engine.selectedSkin) ?? CLIMBER_SKINS[0];
+    const genderLabel = engine.climberGender === 'female' ? '女' : '男';
+
+    ctx.fillStyle = 'rgba(20, 24, 32, 0.14)';
+    ctx.fillRect(cx, cy, cw, 1);
+    cy += 10;
+
+    const telRows: { k: string; v: string; action?: () => void }[] = [
+      {
+        k: '携带补给',
+        v: isFreeSolo ? '徒手无保护' : `岩钉 ×${effPitons} · 镁粉 ×${effChalk}`,
+      },
+      { k: '气象阶段', v: weatherSummary },
+      {
+        k: '出征攀登者',
+        v: `${engine.displayClimberName}（${genderLabel}）· ${activeSkin.name}`,
+        action: () => {
+          this.detailRoute = null;
+          this.activeTab = 'character';
+          this.mainScroll.y = 0;
+        },
+      },
+    ];
+    for (const tr of telRows) {
+      ctx.textAlign = 'left';
+      ctx.fillStyle = SLATE_MUTED;
+      ctx.font = `500 10px ${FONT_FAMILY}`;
+      ctx.fillText(tr.k, cx, cy + 6);
+      ctx.fillStyle = INK;
+      ctx.font = `600 11px ${FONT_FAMILY}`;
+      ctx.fillText(truncateText(ctx, tr.v, cw - (tr.action ? 104 : 74)), cx + 68, cy + 6);
+      if (tr.action) {
+        ctx.textAlign = 'right';
+        ctx.fillStyle = ORANGE;
+        ctx.font = `700 11px ${FONT_FAMILY}`;
+        ctx.fillText('修改', cx + cw, cy + 6);
+        this.addClippedHit('detail-edit-char', cx + cw - 40, cy - 6, 44, 24, bodyY, footerY, tr.action);
+      }
+      cy += 22;
+    }
+
+    ctx.fillStyle = 'rgba(20, 24, 32, 0.14)';
+    ctx.fillRect(cx, cy + 2, cw, 1);
+    cy += 14;
+
+    // Inline 4-Loadout Quick Selector
+    ctx.textAlign = 'left';
+    ctx.fillStyle = INK;
+    ctx.font = `700 12px ${FONT_FAMILY}`;
+    ctx.fillText('本次负重配装', cx, cy + 6);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = SLATE_MUTED;
+    ctx.font = `500 10px ${FONT_FAMILY}`;
+    ctx.fillText(truncateText(ctx, activeLoadout.subtitle, cw - 92), cx + cw, cy + 6);
+    cy += 20;
+
+    const loGap = 6;
+    const loW = (cw - loGap * 3) / 4;
+    const loH = 38;
+    LOADOUT_OPTIONS.forEach((opt, idx) => {
+      const lx = cx + idx * (loW + loGap);
+      const active = opt.id === engine.selectedLoadout;
+      drawBox(ctx, lx, cy, loW, loH, {
+        fill: active ? (opt.noProtection ? CRIMSON : INK) : '#FFFFFF',
+        stroke: active ? INK : 'rgba(20, 24, 32, 0.25)',
+        lineWidth: 1.4,
+      });
+      ctx.textAlign = 'center';
+      ctx.fillStyle = active ? (opt.noProtection ? '#FFFFFF' : PAPER) : INK;
+      ctx.font = `700 11px ${FONT_FAMILY}`;
+      ctx.fillText(opt.label.replace(/攀登|配置/, ''), lx + loW * 0.5, cy + loH * 0.5);
+      this.addClippedHit(`detail-lo-${opt.id}`, lx, cy, loW, loH, bodyY, footerY, () => {
+        engine.setSelectedLoadout(opt.id as LoadoutId);
+      });
+    });
+    cy += loH + 12;
+
+    // Associated Route Medallion Preview
+    if (detailBadge) {
+      const bH = 50;
+      drawBox(ctx, cx, cy, cw, bH, {
+        fill: PAPER_HEADER,
+        stroke: 'rgba(20, 24, 32, 0.16)',
+        lineWidth: 1,
+      });
+      ctx.textAlign = 'left';
+      ctx.fillStyle = INK;
+      ctx.font = `700 12px ${FONT_FAMILY}`;
+      ctx.fillText(`登顶纪念徽章 · ${detailBadge.title}`, cx + 10, cy + 17, cw - 90);
+      ctx.fillStyle = SLATE_TEXT;
+      ctx.font = `500 10px ${FONT_FAMILY}`;
+      ctx.fillText(
+        truncateText(ctx, detailBadge.emblemMotto ?? detailBadge.subtitle, cw - 90),
+        cx + 10,
+        cy + 35
+      );
+      ctx.textAlign = 'right';
+      ctx.fillStyle = engine.completedRoutes.has(route.id) ? EMERALD : SLATE_TEXT;
+      ctx.font = `600 10px ${MONO_FAMILY}`;
+      ctx.fillText(
+        engine.completedRoutes.has(route.id) ? '已收入徽章墙' : '首登解锁',
+        cx + cw - 10,
+        cy + 25
+      );
+      cy += bH + 10;
+    }
+
+    const totalModalH = cy - startY + 12;
+    this.modalScroll.max = Math.max(0, totalModalH - bodyH);
+    this.modalScroll.y = Math.max(0, Math.min(this.modalScroll.max, this.modalScroll.y));
+    ctx.restore();
+    this.drawScrollbar(ctx, this.modalScroll);
+
+    // Footer Primary Start CTA
+    ctx.fillStyle = PAPER_HEADER;
+    ctx.fillRect(mx + 2, footerY, modalW - 4, footerH - 2);
+    ctx.fillStyle = INK;
+    ctx.fillRect(mx, footerY, modalW, 2);
+
+    const ctaW = Math.min(240, modalW - 44);
+    const ctaH = 44;
+    const ctaX = mx + (modalW - ctaW) * 0.5;
+    const ctaY = footerY + (footerH - ctaH) * 0.5;
+    drawBox(ctx, ctaX, ctaY, ctaW, ctaH, {
+      fill: isFreeSolo ? CRIMSON : ORANGE,
+      stroke: INK,
+      lineWidth: 2,
+      shadowOffset: 3,
+    });
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#FFFFFF';
+    ctx.font = `800 15px ${FONT_FAMILY}`;
+    ctx.fillText(isFreeSolo ? '开始徒手攀登' : '开始攀登', ctaX + ctaW * 0.5, ctaY + ctaH * 0.5);
+    this.addHit('detail-start-cta', ctaX, ctaY, ctaW, ctaH, () => {
+      this.startRouteWithArt(engine, route);
+    });
+  }
+
+  // ==================== 3. INTRO STILLNESS OVERLAY (1:1 IntroStillnessOverlay.tsx) ====================
+
+  private renderIntroStillness(
     ctx: CanvasRenderingContext2D,
     engine: ClimbingEngine,
     vp: PlatformViewportMetrics
@@ -789,32 +1988,113 @@ export class WxCanvasUI {
     const w = vp.width;
     const h = vp.height;
     const route = engine.world.route;
-    const alpha = Math.min(1, engine.introElapsedSec / 0.45);
+    const badge = this.badgeById.get(route.id) ?? BADGES[0];
+    const elapsedSec = engine.introElapsedSec;
+    const safeDur = Math.max(0.5, engine.introDurationSec);
+    const progress = Math.max(0, Math.min(1, elapsedSec / safeDur));
 
+    const veilOpacity =
+      elapsedSec < 0.35
+        ? 0.92 - (elapsedSec / 0.35) * 0.16
+        : elapsedSec < 1.75
+          ? 0.76
+          : Math.max(0, 0.76 * (1 - (elapsedSec - 1.75) / Math.max(0.25, safeDur - 1.75)));
+
+    const contentIn = Math.max(0, Math.min(1, (elapsedSec - 0.1) / 0.55));
+    const contentOut =
+      elapsedSec < 1.85
+        ? 1
+        : Math.max(0, 1 - (elapsedSec - 1.85) / Math.max(0.25, safeDur - 2.15));
+    const contentOpacity = contentIn * contentOut;
+    const driftY = (1 - contentIn) * 14 - (1 - contentOut) * 12;
+    const emblemScale = 0.92 + contentIn * 0.08;
+
+    // Radial Alpine Slate Veil
     ctx.save();
-    ctx.globalAlpha = alpha;
-    drawPanel(ctx, w * 0.5 - 140, h * 0.38 - 46, 280, 96, {
-      fill: 'rgba(20, 24, 32, 0.82)',
-      stroke: AMBER,
-      lineWidth: 1.5,
-      radius: 8,
-    });
+    ctx.globalAlpha = veilOpacity;
+    const veil = ctx.createRadialGradient(w * 0.5, h * 0.44, 20, w * 0.5, h * 0.44, Math.max(w, h) * 0.72);
+    veil.addColorStop(0, 'rgba(15, 23, 42, 0.72)');
+    veil.addColorStop(0.72, 'rgba(10, 14, 22, 0.94)');
+    veil.addColorStop(1, 'rgba(7, 10, 16, 0.98)');
+    ctx.fillStyle = veil;
+    ctx.fillRect(0, 0, w, h);
+    ctx.restore();
+
+    if (contentOpacity <= 0.01) return;
+
+    const cy = h * 0.46 + driftY;
+    ctx.save();
+    ctx.globalAlpha = contentOpacity;
+
+    // Kicker: — 岩间静谧 · {tierLabel} —
     ctx.textAlign = 'center';
-    ctx.fillStyle = AMBER;
-    ctx.font = `700 11px ${FONT_FAMILY}`;
-    ctx.fillText(`${route.tierLabel} · ${route.grade} · ${route.heightM}m`, w * 0.5, h * 0.38 - 22);
-    ctx.fillStyle = '#F8FAFC';
-    ctx.font = `800 20px ${FONT_FAMILY}`;
-    ctx.fillText(route.name, w * 0.5, h * 0.38 + 4);
+    ctx.fillStyle = 'rgba(253, 230, 138, 0.85)';
+    ctx.font = `600 11px ${FONT_FAMILY}`;
+    const kickerText = `岩间静谧 · ${route.tierLabel}`;
+    ctx.fillText(kickerText, w * 0.5, cy - 88);
+    const kw = ctx.measureText(kickerText).width;
+    ctx.fillStyle = 'rgba(252, 211, 77, 0.45)';
+    ctx.fillRect(w * 0.5 - kw * 0.5 - 30, cy - 88, 20, 1);
+    ctx.fillRect(w * 0.5 + kw * 0.5 + 10, cy - 88, 20, 1);
+
+    // Large Ceremonial Medallion Crest (108px scaled)
+    const crestSize = 108 * emblemScale;
+    drawRouteMedallionCanvas(ctx, badge, w * 0.5 - crestSize * 0.5, cy - 66, crestSize, {
+      unlocked: true,
+      bestStyle: engine.bestStyles[route.id],
+      isFreeSoloCleared: engine.freeSoloRoutes.has(route.id),
+    });
+
+    // Route Display Title
+    ctx.fillStyle = '#F6F3EC';
+    ctx.font = `800 26px ${FONT_FAMILY}`;
+    ctx.fillText(
+      formatDailyDisplayName(route),
+      w * 0.5,
+      cy + 68,
+      w - 36
+    );
+
+    // Grade · Height · RealName · FreeSolo
+    ctx.font = `600 12px ${MONO_FAMILY}`;
     ctx.fillStyle = '#CBD5E1';
+    const metaParts = [route.grade, `${route.heightM}m`];
+    if (route.realName) metaParts.push(route.realName);
+    if (engine.isFreeSolo) metaParts.push('徒手无保护');
+    ctx.fillText(metaParts.join(' · '), w * 0.5, cy + 96, w - 36);
+
+    // Badge Motto
+    ctx.fillStyle = '#94A3B8';
     ctx.font = `500 11px ${FONT_FAMILY}`;
-    ctx.fillText('轻触屏幕跳过开场', w * 0.5, h * 0.38 + 30);
+    ctx.fillText(
+      `${badge.title} — ${badge.emblemMotto ?? route.location ?? badge.subtitle}`,
+      w * 0.5,
+      cy + 120,
+      w - 40
+    );
+
+    // Hairline Progress Trace
+    const traceW = 144;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
+    ctx.fillRect(w * 0.5 - traceW * 0.5, cy + 144, traceW, 2);
+    ctx.fillStyle = 'rgba(252, 211, 77, 0.85)';
+    ctx.fillRect(w * 0.5 - traceW * 0.5, cy + 144, traceW * progress, 2);
+
+    // Skip cue after 0.55s
+    if (elapsedSec >= 0.55) {
+      const bottomSafe = Math.max(vp.safeAreaBottom + 18, 24);
+      ctx.textAlign = 'right';
+      ctx.fillStyle = 'rgba(203, 213, 225, 0.85)';
+      ctx.font = `500 11px ${FONT_FAMILY}`;
+      ctx.fillText('轻点跳过 →', w - 20, h - bottomSafe);
+    }
+
     ctx.restore();
   }
 
-  // ==================== 3. PLAYING HUD + BOTTOM PRECISION BAR ====================
+  // ==================== 4. DARK FROSTED GAME HUD & ROADBOOK (1:1 GameHUD.tsx) ====================
 
-  private renderPlayingHUD(
+  private renderGameHUD(
     ctx: CanvasRenderingContext2D,
     engine: ClimbingEngine,
     vp: PlatformViewportMetrics,
@@ -822,751 +2102,1591 @@ export class WxCanvasUI {
   ): void {
     const w = vp.width;
     const h = vp.height;
-    const padX = 10;
-    const topY = Math.max(vp.safeAreaTop + 4, 18);
-    const bottomSafe = Math.max(vp.safeAreaBottom, 10);
+    const padEdge = 8;
+    const topSafe = Math.max(vp.safeAreaTop + 6, 14);
+    const bottomSafe = Math.max(vp.safeAreaBottom + 8, 12);
+
     const climber = engine.climber;
     const route = engine.world.route;
+    const isReading = engine.isReadingRoute;
+    const supportsBook = isRouteBookSupported(route);
+    const isFreeSolo = engine.isFreeSolo;
 
-    // Top-left Compact Telemetry Card (stays clear of WeChat capsule button on top-right)
-    const hudW = Math.min(242, Math.max(180, w - vp.capsuleRightInset - padX - 8));
-    const hudH = 82;
-    drawPanel(ctx, padX, topY, hudW, hudH, {
-      fill: 'rgba(244, 237, 224, 0.92)',
-      stroke: INK,
-      lineWidth: 1.5,
-      radius: 8,
-      shadowOffset: 2,
+    // ------------------------------------------------------------------
+    // A. TOP-LEFT UTILITY STACK: Back / Mute / Restart (44x44 dark buttons)
+    // ------------------------------------------------------------------
+    const utilSize = 42;
+    const utilBtns: { id: string; icon: WxIconName; onTap: () => void }[] = [
+      { id: 'hud-back', icon: 'back', onTap: () => engine.returnToTitle() },
+      { id: 'hud-mute', icon: engine.muted ? 'mute' : 'unmute', onTap: () => engine.toggleMute() },
+      { id: 'hud-restart', icon: 'restart', onTap: () => engine.restartCurrentRoute() },
+    ];
+    utilBtns.forEach((b, idx) => {
+      const bx = padEdge;
+      const by = topSafe + idx * (utilSize + 6);
+      drawBox(ctx, bx, by, utilSize, utilSize, {
+        fill: 'rgba(20, 24, 32, 0.84)',
+        stroke: 'rgba(255, 255, 255, 0.16)',
+        lineWidth: 1,
+      });
+      drawWxIcon(ctx, b.icon, bx + utilSize * 0.5, by + utilSize * 0.5, 16, '#F1F5F9');
+      this.addHit(b.id, bx, by, utilSize, utilSize, b.onTap);
     });
 
-    ctx.textAlign = 'left';
-    ctx.fillStyle = INK;
-    ctx.font = `700 12px ${FONT_FAMILY}`;
-    ctx.fillText(
-      `${route.name} ${route.grade}`,
-      padX + 8,
-      topY + 14,
-      hudW - 76
-    );
-    ctx.textAlign = 'right';
-    ctx.fillStyle = AMBER_DARK;
-    ctx.font = `800 12px ${FONT_FAMILY}`;
-    ctx.fillText(
-      `${engine.stats.altitudeM.toFixed(1)}/${route.heightM}m`,
-      padX + hudW - 8,
-      topY + 14
+    // ------------------------------------------------------------------
+    // B. TOP-CENTER SAFE ZONE (Strictly Non-Interactive Telemetry)
+    // Clears left 42px utility stack AND right WeChat capsule!
+    // ------------------------------------------------------------------
+    const leftClear = padEdge + utilSize + 6;
+    const rightClear = Math.max(vp.capsuleRightInset + 6, padEdge + utilSize + 6);
+    const row1MaxW = Math.max(150, w - leftClear - rightClear);
+    const row1CenterX = leftClear + row1MaxW * 0.5;
+
+    // Row 1: Route Identity & Weather
+    const row1H = 38;
+    const row1W = Math.min(row1MaxW, 240);
+    const row1X = row1CenterX - row1W * 0.5;
+    drawBox(ctx, row1X, topSafe, row1W, row1H, {
+      fill: 'rgba(20, 24, 32, 0.84)',
+      stroke: 'rgba(255, 255, 255, 0.16)',
+      lineWidth: 1,
+    });
+
+    ctx.textAlign = 'center';
+    ctx.fillStyle = PAPER;
+    ctx.font = `700 13px ${FONT_FAMILY}`;
+    const rTitle = `${formatDailyDisplayName(route)} ${route.grade}·${route.heightM}m`;
+    ctx.fillText(truncateText(ctx, rTitle, row1W - 12), row1CenterX, topSafe + 13);
+
+    const weatherIcon: WxIconName =
+      engine.weather.type === 'rain'
+        ? 'rain'
+        : engine.weather.type === 'snowstorm'
+          ? 'snow'
+          : engine.weather.type === 'mist'
+            ? 'mist'
+            : 'sun';
+    const subParts = [engine.displayClimberName, route.tierLabel, engine.weather.label];
+    if (isFreeSolo) subParts.push('徒手');
+    if (supportsBook && isReading) subParts.push(engine.isPreClimbReading ? '读线' : '路书');
+    const subLine = subParts.join(' · ');
+    ctx.fillStyle = '#CBD5E1';
+    ctx.font = `500 10px ${FONT_FAMILY}`;
+    ctx.fillText(truncateText(ctx, subLine, row1W - 24), row1CenterX + 5, topSafe + 29);
+    drawWxIcon(
+      ctx,
+      weatherIcon,
+      Math.max(row1X + 10, row1CenterX - Math.min(row1W - 26, ctx.measureText(subLine).width) * 0.5 - 3),
+      topSafe + 29,
+      10,
+      '#7DD3FC'
     );
 
-    // 3 Compact Gauges: 耐力 / 体力 / 镁粉
-    const drawGauge = (label: string, ratio: number, gy: number, color: string) => {
+    // Row 2: Slim 3-Column Telemetry Strip (OR Roadbook Info Strip)
+    // Strictly clears left 42px utility stack AND right edge so it never overlaps Back/Mute/Restart on narrow phones!
+    const row2Y = Math.max(topSafe + row1H + 4, vp.capsuleBottom + 4);
+    const row2SafeSpan = Math.max(180, w - leftClear - padEdge);
+    const row2W = Math.min(286, row2SafeSpan);
+    const row2X = Math.max(leftClear, Math.min(w - padEdge - row2W, (w - row2W) * 0.5));
+    const row2CenterX = row2X + row2W * 0.5;
+    let row3Y = row2Y;
+
+    if (!isReading) {
+      const row2H = 34;
+      drawBox(ctx, row2X, row2Y, row2W, row2H, {
+        fill: 'rgba(20, 24, 32, 0.8)',
+        stroke: 'rgba(255, 255, 255, 0.15)',
+        lineWidth: 1,
+      });
+
+      const stamPct = Math.round((climber.stamina / climber.maxStamina) * 100);
+      const rateRounded = Math.round(engine.staminaRatePerSec * 10) / 10;
+      const rateText =
+        Math.abs(rateRounded) < 0.05
+          ? '0.0/s'
+          : `${rateRounded > 0 ? '+' : ''}${rateRounded.toFixed(1)}/s`;
+      const stamStatus = climber.isResting
+        ? '休整'
+        : climber.isShakingOut
+          ? '甩手'
+          : climber.isStemming
+            ? '省力'
+            : stamPct <= 25
+              ? '力竭'
+              : stamPct <= 55
+                ? '吃力'
+                : '平稳';
+
+      const col1W = row2W * 0.46;
+      const col2W = row2W * 0.27;
+      const col3W = row2W - col1W - col2W;
+
+      // Col 1: Stamina + Rate + %
+      const c1x = row2X + 7;
+      const c1iw = col1W - 12;
       ctx.textAlign = 'left';
-      ctx.fillStyle = INK;
-      ctx.font = `700 10px ${FONT_FAMILY}`;
-      ctx.fillText(label, padX + 8, gy + 5);
-      const bx = padX + 34;
-      const bw = hudW - 70;
-      ctx.fillStyle = '#D6CFC0';
-      ctx.fillRect(bx, gy + 1, bw, 8);
-      ctx.fillStyle = color;
-      ctx.fillRect(bx, gy + 1, Math.max(0, Math.min(1, ratio)) * bw, 8);
-      ctx.strokeStyle = INK;
-      ctx.lineWidth = 1;
-      ctx.strokeRect(bx, gy + 1, bw, 8);
+      ctx.fillStyle = '#E2E8F0';
+      ctx.font = `600 9.5px ${FONT_FAMILY}`;
+      ctx.fillText(`耐力·${stamStatus}`, c1x, row2Y + 11);
       ctx.textAlign = 'right';
-      ctx.fillStyle = INK;
+      ctx.fillStyle = '#F1F5F9';
+      ctx.font = `700 9.5px ${MONO_FAMILY}`;
+      const pctText = `${stamPct}%`;
+      ctx.fillText(pctText, c1x + c1iw, row2Y + 11);
+      const pw = ctx.measureText(pctText).width;
+      ctx.fillStyle =
+        rateRounded > 0.05
+          ? '#6EE7B7'
+          : rateRounded <= -2.2
+            ? '#FCA5A5'
+            : rateRounded < -0.05
+              ? '#FCD34D'
+              : '#94A3B8';
+      ctx.font = `500 9px ${MONO_FAMILY}`;
+      ctx.fillText(rateText, c1x + c1iw - pw - 4, row2Y + 11);
+
+      ctx.fillStyle = '#1E293B';
+      ctx.fillRect(c1x, row2Y + 21, c1iw, 5);
+      ctx.fillStyle = stamPct <= 25 ? '#EF4444' : stamPct <= 55 ? '#F59E0B' : '#34D399';
+      ctx.fillRect(c1x, row2Y + 21, c1iw * Math.max(0, Math.min(1, stamPct / 100)), 5);
+
+      // Divider 1
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
+      ctx.fillRect(row2X + col1W, row2Y + 7, 1, 20);
+
+      // Col 2: Health
+      const c2x = row2X + col1W + 6;
+      const c2iw = col2W - 12;
+      const healthPct = Math.round(climber.health);
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#CBD5E1';
+      ctx.font = `500 9.5px ${FONT_FAMILY}`;
+      ctx.fillText('体力', c2x, row2Y + 11);
+      ctx.textAlign = 'right';
+      ctx.fillStyle = '#F1F5F9';
+      ctx.font = `700 9.5px ${MONO_FAMILY}`;
+      ctx.fillText(`${healthPct}%`, c2x + c2iw, row2Y + 11);
+      ctx.fillStyle = '#1E293B';
+      ctx.fillRect(c2x, row2Y + 21, c2iw, 5);
+      ctx.fillStyle = healthPct <= 35 ? '#EF4444' : '#38BDF8';
+      ctx.fillRect(c2x, row2Y + 21, c2iw * Math.max(0, Math.min(1, healthPct / 100)), 5);
+
+      // Divider 2
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.14)';
+      ctx.fillRect(row2X + col1W + col2W, row2Y + 7, 1, 20);
+
+      // Col 3: Chalk or Free Solo
+      const c3x = row2X + col1W + col2W + 6;
+      const c3iw = col3W - 12;
+      if (isFreeSolo) {
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#94A3B8';
+        ctx.font = `500 9px ${FONT_FAMILY}`;
+        ctx.fillText('徒手', c3x + c3iw * 0.5, row2Y + 11);
+        ctx.fillStyle = '#FCD34D';
+        ctx.font = `700 9.5px ${MONO_FAMILY}`;
+        ctx.fillText('耗体-50%', c3x + c3iw * 0.5, row2Y + 24);
+      } else {
+        const chalkPct = Math.round(climber.chalk);
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#CBD5E1';
+        ctx.font = `500 9.5px ${FONT_FAMILY}`;
+        ctx.fillText('镁粉', c3x, row2Y + 11);
+        ctx.textAlign = 'right';
+        ctx.fillStyle = '#F1F5F9';
+        ctx.font = `700 9.5px ${MONO_FAMILY}`;
+        ctx.fillText(`${chalkPct}%`, c3x + c3iw, row2Y + 11);
+        ctx.fillStyle = '#1E293B';
+        ctx.fillRect(c3x, row2Y + 21, c3iw, 5);
+        ctx.fillStyle = '#F1F5F9';
+        ctx.fillRect(c3x, row2Y + 21, c3iw * Math.max(0, Math.min(1, chalkPct / 100)), 5);
+      }
+
+      row3Y = row2Y + row2H + 5;
+    } else {
+      // Roadbook Mode Non-Interactive Info Strip (1:1 GameHUD.tsx)
+      const lastAttempt = engine.roadbookRecord?.lastAttempt ?? null;
+      const stripH = lastAttempt ? 38 : 22;
+      drawBox(ctx, row2X, row2Y, row2W, stripH, {
+        fill: 'rgba(20, 24, 32, 0.88)',
+        stroke: 'rgba(255, 255, 255, 0.16)',
+        lineWidth: 1,
+      });
+
+      const saveLabel = engine.hasUnsavedRoadbook
+        ? '未保存'
+        : engine.hasSavedRoadbook
+          ? '已存档'
+          : '点岩点连线';
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#F4F1EA';
+      ctx.font = `600 10px ${MONO_FAMILY}`;
+      ctx.fillText(
+        `${lastAttempt ? '路书复盘' : '路书读线'} · 已标 ${engine.betaPins.length} 步 · ${saveLabel}`,
+        row2CenterX,
+        row2Y + 11,
+        row2W - 10
+      );
+
+      if (lastAttempt) {
+        const outcomeLabel =
+          lastAttempt.outcome === 'SUMMIT'
+            ? '上次登顶'
+            : lastAttempt.outcome === 'FALLEN'
+              ? '上次坠落'
+              : '上次试攀';
+        const riskCount = (lastAttempt.healthDrops ?? []).filter(
+          (d) =>
+            d.kind === 'stamina_critical' ||
+            d.healthLost >= 8 ||
+            d.healthAfter <= 45 ||
+            d.staminaAfter <= 16
+        ).length;
+        const riskText = riskCount > 0 ? ` · 风险区 ${riskCount}` : '';
+        ctx.fillStyle = lastAttempt.outcome === 'SUMMIT' ? '#6EE7B7' : '#FDBA74';
+        ctx.font = `600 9.5px ${MONO_FAMILY}`;
+        ctx.fillText(
+          `${outcomeLabel} · ${lastAttempt.maxAltitudeM.toFixed(1)}/${lastAttempt.routeHeightM}m · ${lastAttempt.movesMade} 步${riskText}`,
+          row2CenterX,
+          row2Y + 27,
+          row2W - 12
+        );
+      }
+
+      row3Y = row2Y + stripH + 5;
+    }
+
+    // Row 3: Priority-Arbitrated Single-Line Status Cue (strictly inside [leftClear, w - padEdge], with inline tactical dismiss)
+    this.renderTopStatusCue(ctx, engine, leftClear, w - padEdge, row3Y, nowMs);
+
+    // ------------------------------------------------------------------
+    // C. MID-LOWER-LEFT TACTICAL RAIL (Roadbook / Shake-Out OR Roadbook Camera & Archives)
+    // ------------------------------------------------------------------
+    const leftRailX = padEdge;
+    const leftRailBottom = h - bottomSafe - 74;
+
+    if (supportsBook && isReading) {
+      const rbItems: {
+        id: string;
+        icon: WxIconName;
+        label: string;
+        fill?: string;
+        stroke?: string;
+        fg?: string;
+        onTap: () => void;
+      }[] = [
+        {
+          id: 'rb-up',
+          icon: 'up',
+          label: '上看',
+          onTap: () => engine.jumpReadCamera('up'),
+        },
+        {
+          id: 'rb-reset',
+          icon: 'reset',
+          label: '回位',
+          onTap: () => engine.jumpReadCamera('reset'),
+        },
+      ];
+      const lastAttempt = engine.roadbookRecord?.lastAttempt ?? null;
+      if (lastAttempt) {
+        rbItems.push({
+          id: 'rb-review-toggle',
+          icon: engine.showAttemptReview ? 'eye' : 'eyeOff',
+          label: '轨迹',
+          fill: engine.showAttemptReview ? 'rgba(249, 115, 22, 0.28)' : 'rgba(20, 24, 32, 0.88)',
+          stroke: engine.showAttemptReview ? 'rgba(251, 146, 60, 0.75)' : 'rgba(255, 255, 255, 0.18)',
+          fg: engine.showAttemptReview ? '#FFEDD5' : '#CBD5E1',
+          onTap: () => engine.toggleAttemptReview(),
+        });
+      }
+      if (lastAttempt?.outcome === 'FALLEN' && lastAttempt.fallPos) {
+        rbItems.push({
+          id: 'rb-focus-fall',
+          icon: 'crosshair',
+          label: '坠落点',
+          fill: 'rgba(69, 10, 10, 0.72)',
+          stroke: 'rgba(248, 113, 113, 0.6)',
+          fg: '#FEE2E2',
+          onTap: () => engine.focusLastFall(),
+        });
+      }
+
+      const archives = engine.roadbookArchives.slice(0, 3);
+      const minTopY = topSafe + utilSize * 3 + 18;
+      const availSpan = Math.max(140, leftRailBottom - minTopY);
+      let btnH = 44;
+      let btnGap = 6;
+      let slotH = 26;
+      let slotGap = 4;
+      let archiveBoxH = archives.length > 0 ? 18 + archives.length * (slotH + slotGap) : 0;
+      let totalStackH = rbItems.length * (btnH + btnGap) + (archiveBoxH > 0 ? archiveBoxH + 4 : 0);
+
+      // Compact Roadbook left rail automatically on short viewports so it never overlaps top or bottom HUD
+      if (totalStackH > availSpan) {
+        btnH = 36;
+        btnGap = 4;
+        slotH = 22;
+        slotGap = 3;
+        archiveBoxH = archives.length > 0 ? 16 + archives.length * (slotH + slotGap) : 0;
+        totalStackH = rbItems.length * (btnH + btnGap) + (archiveBoxH > 0 ? archiveBoxH + 4 : 0);
+      }
+
+      let ly = Math.max(minTopY, leftRailBottom - totalStackH);
+
+      for (const item of rbItems) {
+        drawBox(ctx, leftRailX, ly, 52, btnH, {
+          fill: item.fill ?? 'rgba(20, 24, 32, 0.88)',
+          stroke: item.stroke ?? 'rgba(255, 255, 255, 0.18)',
+          lineWidth: 1,
+        });
+        const fg = item.fg ?? '#F1F5F9';
+        drawWxIcon(ctx, item.icon, leftRailX + 26, ly + btnH * 0.34, btnH >= 40 ? 14 : 12, fg);
+        ctx.textAlign = 'center';
+        ctx.fillStyle = fg;
+        ctx.font = `600 ${btnH >= 40 ? 10 : 9.5}px ${FONT_FAMILY}`;
+        ctx.fillText(item.label, leftRailX + 26, ly + btnH * 0.74);
+        this.addHit(item.id, leftRailX, ly, 52, btnH, item.onTap);
+        ly += btnH + btnGap;
+      }
+
+      // Historical Roadbook Archive Slots (1~3)
+      if (archives.length > 0) {
+        drawBox(ctx, leftRailX, ly, 52, archiveBoxH, {
+          fill: 'rgba(20, 24, 32, 0.88)',
+          stroke: 'rgba(255, 255, 255, 0.16)',
+          lineWidth: 1,
+        });
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#94A3B8';
+        ctx.font = `600 9px ${FONT_FAMILY}`;
+        ctx.fillText('存档', leftRailX + 26, ly + 9);
+        let sy = ly + (btnH >= 40 ? 18 : 16);
+        for (const slot of archives) {
+          drawBox(ctx, leftRailX + 4, sy, 44, slotH, {
+            fill: 'rgba(255, 255, 255, 0.08)',
+            stroke: 'rgba(255, 255, 255, 0.2)',
+            lineWidth: 1,
+          });
+          ctx.fillStyle = '#E2E8F0';
+          ctx.font = `600 9px ${MONO_FAMILY}`;
+          ctx.fillText(truncateText(ctx, slot.label, 40), leftRailX + 26, sy + slotH * 0.5);
+          this.addHit(`rb-slot-${slot.id}`, leftRailX + 4, sy, 44, slotH, () => {
+            engine.loadRoadbookSlot(slot.id);
+          });
+          sy += slotH + slotGap;
+        }
+      }
+    } else {
+      // Climbing Left Tactical Buttons: Roadbook + Contextual Shake-Out
+      const showShake = engine.canShakeOut && !engine.isDraggingLimb;
+      const count = (supportsBook ? 1 : 0) + (showShake ? 1 : 0);
+      let ly = leftRailBottom - count * 60;
+
+      if (supportsBook) {
+        drawBox(ctx, leftRailX, ly, 54, 54, {
+          fill: 'rgba(20, 24, 32, 0.86)',
+          stroke: 'rgba(56, 189, 248, 0.52)',
+          lineWidth: 1.2,
+        });
+        drawWxIcon(ctx, 'roadbook', leftRailX + 27, ly + 16, 15, '#BAE6FD', 'roadbook');
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#BAE6FD';
+        ctx.font = `600 11px ${FONT_FAMILY}`;
+        ctx.fillText('路书', leftRailX + 27, ly + 34);
+        if (engine.betaPins.length > 0) {
+          ctx.fillStyle = '#7DD3FC';
+          ctx.font = `600 9px ${MONO_FAMILY}`;
+          ctx.fillText(`${engine.betaPins.length}步`, leftRailX + 27, ly + 46);
+        }
+        this.addHit('hud-roadbook', leftRailX, ly, 54, 54, () => engine.toggleRouteRead());
+        ly += 60;
+      }
+
+      if (showShake) {
+        drawBox(ctx, leftRailX, ly, 54, 54, {
+          fill: 'rgba(15, 31, 27, 0.92)',
+          stroke: 'rgba(52, 211, 153, 0.65)',
+          lineWidth: 1.2,
+        });
+        drawWxIcon(ctx, 'shake', leftRailX + 27, ly + 16, 15, '#A7F3D0', 'shake');
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#A7F3D0';
+        ctx.font = `600 11px ${FONT_FAMILY}`;
+        ctx.fillText('甩臂', leftRailX + 27, ly + 34);
+        ctx.fillStyle = '#6EE7B7';
+        ctx.font = `500 9px ${FONT_FAMILY}`;
+        ctx.fillText('回耐', leftRailX + 27, ly + 46);
+        this.addHit('hud-shake', leftRailX, ly, 54, 54, () => engine.shakeOutHand());
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // D. BOTTOM-LEFT FRAMELESS ALTITUDE PROGRESS READOUT (1:1 GameHUD.tsx)
+    // ------------------------------------------------------------------
+    const progPct = Math.max(
+      0,
+      Math.min(100, Math.round((engine.stats.altitudeM / Math.max(1, route.heightM)) * 100))
+    );
+    const blX = padEdge + 2;
+    const blY = h - bottomSafe;
+    const curPitch = engine.currentPitch;
+
+    ctx.save();
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.9)';
+    ctx.shadowBlur = 4;
+    ctx.textAlign = 'left';
+    ctx.fillStyle = curPitch?.isCrux ? '#FCD34D' : 'rgba(254, 243, 199, 0.92)';
+    ctx.font = `600 10px ${FONT_FAMILY}`;
+    ctx.fillText(
+      truncateText(
+        ctx,
+        curPitch ? `${engine.displayClimberName} · ${curPitch.name}` : engine.displayClimberName,
+        142
+      ),
+      blX,
+      blY - 40
+    );
+
+    ctx.fillStyle = PAPER;
+    ctx.font = `800 24px ${MONO_FAMILY}`;
+    const pctStr = `${progPct}%`;
+    ctx.fillText(pctStr, blX, blY - 18);
+    const pctW = ctx.measureText(pctStr).width;
+    ctx.fillStyle = 'rgba(203, 213, 225, 0.9)';
+    ctx.font = `600 10px ${MONO_FAMILY}`;
+    ctx.fillText(`${Math.round(engine.stats.altitudeM)}m`, blX + pctW + 5, blY - 14);
+    ctx.restore();
+
+    // Progress hairline with Crux amber bands & Bivouac emerald ticks
+    const pBarW = 100;
+    const pBarY = blY - 4;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+    ctx.fillRect(blX, pBarY, pBarW, 3);
+    for (const p of engine.pitchSections) {
+      if (!p.isCrux) continue;
+      const sx = blX + p.minRatio * pBarW;
+      const sw = Math.max(4, (Math.min(1, p.maxRatio) - p.minRatio) * pBarW);
+      ctx.fillStyle = 'rgba(251, 191, 36, 0.5)';
+      ctx.fillRect(sx, pBarY, sw, 3);
+    }
+    ctx.fillStyle = PAPER;
+    ctx.fillRect(blX, pBarY, (pBarW * progPct) / 100, 3);
+    for (const r of engine.bivouacRatios) {
+      const tx = blX + Math.max(0.02, Math.min(0.98, r)) * pBarW;
+      ctx.fillStyle = '#6EE7B7';
+      ctx.fillRect(tx - 1, pBarY - 2, 2, 7);
+    }
+
+    // ------------------------------------------------------------------
+    // E. LOWER-RIGHT THUMB RAIL (Piton/Chalk OR Roadbook Edit & Confirm)
+    // ------------------------------------------------------------------
+    const rightBtnW = 56;
+    const rightX = w - padEdge - rightBtnW;
+
+    if (supportsBook && isReading) {
+      const rbActions: {
+        id: string;
+        icon: WxIconName;
+        label: string;
+        h: number;
+        fill: string;
+        stroke: string;
+        fg: string;
+        disabled?: boolean;
+        onTap: () => void;
+      }[] = [
+        {
+          id: 'rb-undo',
+          icon: 'undo',
+          label: '撤销',
+          h: 46,
+          fill: 'rgba(20, 24, 32, 0.88)',
+          stroke: 'rgba(255, 255, 255, 0.18)',
+          fg: '#F1F5F9',
+          disabled: engine.betaPins.length === 0,
+          onTap: () => engine.undoBetaPin(),
+        },
+        {
+          id: 'rb-clear',
+          icon: 'trash',
+          label: '清空',
+          h: 46,
+          fill: 'rgba(69, 10, 10, 0.6)',
+          stroke: 'rgba(248, 113, 113, 0.45)',
+          fg: '#FECACA',
+          disabled: engine.betaPins.length === 0,
+          onTap: () => engine.clearBetaPins(),
+        },
+      ];
+
+      if (engine.hasUnsavedRoadbook && engine.hasSavedRoadbook) {
+        rbActions.push({
+          id: 'rb-revert',
+          icon: 'restart',
+          label: '还原',
+          h: 46,
+          fill: 'rgba(20, 24, 32, 0.88)',
+          stroke: 'rgba(255, 255, 255, 0.24)',
+          fg: '#E2E8F0',
+          onTap: () => engine.revertRoadbook(),
+        });
+      }
+
+      rbActions.push({
+        id: 'rb-save',
+        icon: 'save',
+        label: engine.hasUnsavedRoadbook ? '保存' : '已存',
+        h: 48,
+        fill: engine.hasUnsavedRoadbook
+          ? 'rgba(245, 158, 11, 0.28)'
+          : 'rgba(6, 78, 59, 0.65)',
+        stroke: engine.hasUnsavedRoadbook
+          ? 'rgba(251, 191, 36, 0.82)'
+          : 'rgba(52, 211, 153, 0.55)',
+        fg: engine.hasUnsavedRoadbook ? '#FEF3C7' : '#A7F3D0',
+        disabled: engine.betaPins.length === 0 && !engine.hasUnsavedRoadbook,
+        onTap: () => engine.saveRoadbook(),
+      });
+
+      rbActions.push({
+        id: 'rb-go',
+        icon: 'play',
+        label: engine.isPreClimbReading ? '开攀' : '继续',
+        h: 56,
+        fill: PAPER,
+        stroke: PAPER,
+        fg: INK,
+        onTap: () => engine.toggleRouteRead(),
+      });
+
+      const stackH = rbActions.reduce((acc, a) => acc + a.h + 6, -6);
+      let ry = h - bottomSafe - stackH;
+      for (const a of rbActions) {
+        ctx.save();
+        if (a.disabled) ctx.globalAlpha = 0.35;
+        drawBox(ctx, rightX, ry, rightBtnW, a.h, {
+          fill: a.fill,
+          stroke: a.stroke,
+          lineWidth: 1.2,
+        });
+        drawWxIcon(ctx, a.icon, rightX + rightBtnW * 0.5, ry + a.h * 0.36, 14, a.fg);
+        ctx.textAlign = 'center';
+        ctx.fillStyle = a.fg;
+        ctx.font = `700 10.5px ${FONT_FAMILY}`;
+        ctx.fillText(a.label, rightX + rightBtnW * 0.5, ry + a.h * 0.74);
+        ctx.restore();
+        if (!a.disabled) {
+          this.addHit(a.id, rightX, ry, rightBtnW, a.h, a.onTap);
+        }
+        ry += a.h + 6;
+      }
+    } else if (isFreeSolo) {
+      const fsH = 44;
+      const fsY = h - bottomSafe - fsH;
+      drawBox(ctx, rightX + 4, fsY, 52, fsH, {
+        fill: 'rgba(27, 17, 21, 0.86)',
+        stroke: 'rgba(239, 68, 68, 0.52)',
+        lineWidth: 1,
+      });
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#FECACA';
       ctx.font = `700 10px ${FONT_FAMILY}`;
-      ctx.fillText(`${Math.round(ratio * 100)}%`, padX + hudW - 8, gy + 5);
+      ctx.fillText('徒手', rightX + 30, fsY + 15);
+      ctx.fillStyle = '#FCD34D';
+      ctx.font = `700 9.5px ${MONO_FAMILY}`;
+      ctx.fillText('SSS', rightX + 30, fsY + 30);
+    } else {
+      const btnH = 60;
+      const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.01);
+      const pitonPulse =
+        engine.tutorial.active && engine.tutorial.variant === 'basic' && engine.tutorial.step === 2;
+      const chalkPulse =
+        engine.tutorial.active && engine.tutorial.variant === 'basic' && engine.tutorial.step === 3;
+
+      const pitonDisabled =
+        climber.pitonsLeft <= 0 || climber.isFalling || climber.dynoFlight !== null;
+      const chalkDisabled =
+        climber.chalkUses <= 0 || climber.isFalling || climber.dynoFlight !== null;
+
+      const chalkY = h - bottomSafe - btnH;
+      const pitonY = chalkY - btnH - 8;
+
+      // Piton Button
+      ctx.save();
+      if (pitonDisabled) ctx.globalAlpha = 0.4;
+      drawBox(ctx, rightX, pitonY, rightBtnW, btnH, {
+        fill: pitonPulse
+          ? `rgba(234, 88, 12, ${0.75 + pulse * 0.25})`
+          : 'rgba(28, 22, 20, 0.88)',
+        stroke: pitonPulse ? '#FBBF24' : 'rgba(249, 115, 22, 0.58)',
+        lineWidth: pitonPulse ? 2 : 1.2,
+      });
+      const pFg = pitonPulse ? '#FFFFFF' : '#FED7AA';
+      drawWxIcon(ctx, 'piton', rightX + rightBtnW * 0.5, pitonY + 16, 15, pFg, 'piton');
+      ctx.textAlign = 'center';
+      ctx.fillStyle = pFg;
+      ctx.font = `600 11px ${FONT_FAMILY}`;
+      ctx.fillText('岩钉', rightX + rightBtnW * 0.5, pitonY + 35);
+      ctx.fillStyle = pitonPulse ? '#FEF3C7' : '#FDBA74';
+      ctx.font = `700 10px ${MONO_FAMILY}`;
+      ctx.fillText(`×${climber.pitonsLeft}`, rightX + rightBtnW * 0.5, pitonY + 49);
+      ctx.restore();
+      if (!pitonDisabled) {
+        this.addHit('hud-piton', rightX, pitonY, rightBtnW, btnH, () => engine.placePiton());
+      }
+
+      // Chalk Button
+      ctx.save();
+      if (chalkDisabled) ctx.globalAlpha = 0.4;
+      drawBox(ctx, rightX, chalkY, rightBtnW, btnH, {
+        fill: chalkPulse
+          ? `rgba(241, 245, 249, ${0.82 + pulse * 0.18})`
+          : 'rgba(20, 24, 32, 0.88)',
+        stroke: chalkPulse ? '#FBBF24' : 'rgba(255, 255, 255, 0.26)',
+        lineWidth: chalkPulse ? 2 : 1.2,
+      });
+      const cFg = chalkPulse ? '#0F172A' : '#F1F5F9';
+      drawWxIcon(ctx, 'chalk', rightX + rightBtnW * 0.5, chalkY + 16, 15, cFg, 'chalk');
+      ctx.textAlign = 'center';
+      ctx.fillStyle = cFg;
+      ctx.font = `600 11px ${FONT_FAMILY}`;
+      ctx.fillText('镁粉', rightX + rightBtnW * 0.5, chalkY + 35);
+      ctx.fillStyle = chalkPulse ? '#334155' : '#CBD5E1';
+      ctx.font = `700 10px ${MONO_FAMILY}`;
+      ctx.fillText(`×${climber.chalkUses}`, rightX + rightBtnW * 0.5, chalkY + 49);
+      ctx.restore();
+      if (!chalkDisabled) {
+        this.addHit('hud-chalk', rightX, chalkY, rightBtnW, btnH, () => engine.applyChalk());
+      }
+    }
+
+    // ------------------------------------------------------------------
+    // F. CONTEXTUAL OVERLAP CONTROL SELECTOR (Strictly Hidden When No Overlap!)
+    // 100% aligned with GameHUD.tsx + User Decision 4
+    // ------------------------------------------------------------------
+    if (
+      engine.overlappingControlNodes.length >= 2 &&
+      !isReading &&
+      !climber.isFalling &&
+      !climber.dynoFlight
+    ) {
+      this.renderContextualOverlapBar(ctx, engine, w, h, bottomSafe, nowMs);
+    }
+  }
+
+  private renderTopStatusCue(
+    ctx: CanvasRenderingContext2D,
+    engine: ClimbingEngine,
+    safeLeft: number,
+    safeRight: number,
+    y: number,
+    nowMs: number
+  ): void {
+    const climber = engine.climber;
+    const route = engine.world.route;
+    const isReading = engine.isReadingRoute;
+    const maxW = Math.max(140, safeRight - safeLeft);
+    const cx = safeLeft + maxW * 0.5;
+
+    const drawStrip = (
+      text: string,
+      opts: {
+        fill: string;
+        stroke?: string;
+        fg: string;
+        progressRatio?: number;
+        progressColor?: string;
+        dotColor?: string;
+        icon?: WxIconName;
+        iconColor?: string;
+        onDismiss?: () => void;
+      }
+    ) => {
+      ctx.font = `600 10.5px ${FONT_FAMILY}`;
+      const textW = ctx.measureText(text).width;
+      const extraL = opts.dotColor || opts.icon ? 16 : 0;
+      const extraR = opts.onDismiss ? 22 : 0;
+      const boxW = Math.min(maxW, Math.max(120, textW + extraL + extraR + 18));
+      const boxH = opts.progressRatio !== undefined ? 26 : 22;
+      const bx = Math.max(safeLeft, Math.min(safeRight - boxW, cx - boxW * 0.5));
+
+      drawBox(ctx, bx, y, boxW, boxH, {
+        fill: opts.fill,
+        stroke: opts.stroke,
+        lineWidth: opts.stroke ? 1 : 0,
+      });
+
+      const tx = bx + 9 + extraL;
+      if (opts.dotColor) {
+        const pulse = 0.55 + 0.45 * Math.sin(nowMs * 0.01);
+        ctx.save();
+        ctx.globalAlpha = 0.5 * pulse;
+        ctx.beginPath();
+        ctx.arc(bx + 13, y + 11, 5.5, 0, Math.PI * 2);
+        ctx.fillStyle = opts.dotColor;
+        ctx.fill();
+        ctx.restore();
+        ctx.beginPath();
+        ctx.arc(bx + 13, y + 11, 3, 0, Math.PI * 2);
+        ctx.fillStyle = opts.dotColor;
+        ctx.fill();
+      } else if (opts.icon) {
+        drawWxIcon(ctx, opts.icon, bx + 13, y + 11, 11, opts.iconColor ?? opts.fg);
+      }
+
+      ctx.textAlign = 'left';
+      ctx.fillStyle = opts.fg;
+      ctx.fillText(truncateText(ctx, text, boxW - extraL - extraR - 18), tx, y + 11);
+
+      if (opts.onDismiss) {
+        const closeCx = bx + boxW - 12;
+        const closeCy = y + 11;
+        drawWxIcon(ctx, 'close', closeCx, closeCy, 10, opts.fg);
+        this.addHit('hud-dismiss-hint', bx + boxW - 26, y - 4, 28, boxH + 8, opts.onDismiss);
+      }
+
+      if (opts.progressRatio !== undefined) {
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
+        ctx.fillRect(bx + 6, y + boxH - 4, boxW - 12, 2);
+        ctx.fillStyle = opts.progressColor ?? AMBER;
+        ctx.fillRect(
+          bx + 6,
+          y + boxH - 4,
+          (boxW - 12) * Math.max(0, Math.min(1, opts.progressRatio)),
+          2
+        );
+      }
     };
 
-    const stamRatio = climber.stamina / climber.maxStamina;
-    drawGauge('耐力', stamRatio, topY + 26, stamRatio < 0.25 ? CRIMSON : AMBER);
-    drawGauge('体力', climber.health / 100, topY + 43, climber.health < 35 ? CRIMSON : EMERALD);
-    drawGauge('镁粉', climber.chalk / 100, topY + 60, SKY);
-
-    // Right-Side Tactical Action Column (positioned safely below WeChat capsule)
-    const rightBtnW = 54;
-    const rightBtnH = 44;
-    const rightX = w - padX - rightBtnW;
-    let rightY = Math.max(vp.capsuleBottom + 8, topY + 46);
-
-    if (!engine.isFreeSolo) {
-      this.renderButton(
-        ctx,
-        'act-piton',
-        rightX,
-        rightY,
-        rightBtnW,
-        rightBtnH,
-        '岩钉',
-        () => engine.placePiton(),
-        {
-          fill: '#FEF3C7',
-          sublabel: `剩${climber.pitonsLeft}`,
-          fontSize: 12,
-          bold: true,
-          disabled: climber.pitonsLeft <= 0 || climber.isFalling,
-        }
-      );
-      rightY += rightBtnH + 6;
-
-      this.renderButton(
-        ctx,
-        'act-chalk',
-        rightX,
-        rightY,
-        rightBtnW,
-        rightBtnH,
-        '镁粉',
-        () => engine.applyChalk(),
-        {
-          fill: '#E0F2FE',
-          sublabel: `剩${climber.chalkUses}`,
-          fontSize: 12,
-          bold: true,
-          disabled: climber.chalkUses <= 0 || climber.isFalling,
-        }
-      );
-      rightY += rightBtnH + 6;
-    }
-
-    this.renderButton(
-      ctx,
-      'act-shake',
-      rightX,
-      rightY,
-      rightBtnW,
-      rightBtnH,
-      '甩臂',
-      () => engine.shakeOutHand(),
-      { fill: PAPER, sublabel: '回耐', fontSize: 12, bold: true, disabled: climber.isFalling }
-    );
-    rightY += rightBtnH + 6;
-
-    if (isRouteBookSupported(route)) {
-      this.renderButton(
-        ctx,
-        'act-roadbook',
-        rightX,
-        rightY,
-        rightBtnW,
-        rightBtnH,
-        '路书',
-        () => engine.toggleRouteRead(),
-        { fill: '#ECFDF5', sublabel: `${engine.betaPins.length}步`, fontSize: 12, bold: true }
-      );
-      rightY += rightBtnH + 6;
-    }
-
-    // Small utility row below right column (Mute + Menu)
-    this.renderButton(
-      ctx,
-      'act-mute',
-      rightX,
-      rightY,
-      rightBtnW,
-      36,
-      engine.muted ? '静音' : '音效',
-      () => engine.toggleMute(),
-      { fill: PAPER_ALT, fontSize: 11 }
-    );
-    rightY += 42;
-
-    this.renderButton(
-      ctx,
-      'act-back',
-      rightX,
-      rightY,
-      rightBtnW,
-      36,
-      '大厅',
-      () => engine.returnToTitle(),
-      { fill: PAPER_ALT, fontSize: 11 }
-    );
-
-    // Dynamic Banners Stack (Top-center below telemetry card)
-    let bannerY = topY + hudH + 8;
-    const bannerW = Math.min(w - padX * 2 - rightBtnW - 10, 290);
-
-    if (engine.weatherIncident) {
-      drawPanel(ctx, padX, bannerY, bannerW, 42, {
-        fill: 'rgba(153, 27, 27, 0.92)',
-        stroke: '#FCA5A5',
-        radius: 6,
+    if (engine.weatherIncident && !isReading) {
+      const inc = engine.weatherIncident;
+      const ratio = 1 - Math.max(0, Math.min(1, inc.timer / Math.max(0.1, inc.duration)));
+      const isTele = inc.phase === 'telegraph';
+      drawStrip(`${inc.label} · ${inc.hint}`, {
+        fill: isTele ? 'rgba(38, 17, 22, 0.92)' : 'rgba(28, 25, 23, 0.92)',
+        stroke: isTele ? 'rgba(248, 113, 113, 0.8)' : 'rgba(251, 191, 36, 0.8)',
+        fg: isTele ? '#FEE2E2' : '#FEF3C7',
+        icon: inc.type === 'crosswind_gust' ? 'wind' : 'warning',
+        iconColor: inc.type === 'crosswind_gust' ? '#7DD3FC' : '#FCA5A5',
+        progressRatio: ratio,
+        progressColor: isTele ? '#F87171' : '#FBBF24',
       });
-      ctx.textAlign = 'left';
-      ctx.fillStyle = '#FEF2F2';
-      ctx.font = `700 12px ${FONT_FAMILY}`;
-      ctx.fillText(`⚠ ${engine.weatherIncident.label}`, padX + 8, bannerY + 14);
-      ctx.font = `500 10px ${FONT_FAMILY}`;
-      ctx.fillText(engine.weatherIncident.hint, padX + 8, bannerY + 30, bannerW - 16);
-      bannerY += 48;
+      return;
     }
 
-    if (engine.pitchBanner) {
-      drawPanel(ctx, padX, bannerY, bannerW, 38, {
-        fill: 'rgba(20, 24, 32, 0.86)',
-        stroke: engine.pitchBanner.isCrux ? CRIMSON : AMBER,
-        radius: 6,
+    if (engine.dynoProgress !== null) {
+      const dp = engine.dynoProgress;
+      const label =
+        dp >= 0.999
+          ? engine.onSpringHold
+            ? '蹬壁蓄满 · 松手跃抓'
+            : '蓄力已满 · 松手跃抓'
+          : `${engine.onSpringHold ? '蹬壁蓄力' : '跃抓蓄力'} ${Math.round(dp * 100)}%`;
+      drawStrip(label, {
+        fill: 'rgba(20, 24, 32, 0.92)',
+        stroke: 'rgba(251, 191, 36, 0.78)',
+        fg: '#FCD34D',
+        icon: 'zap',
+        iconColor: '#FCD34D',
       });
-      ctx.textAlign = 'left';
-      ctx.fillStyle = AMBER;
-      ctx.font = `700 12px ${FONT_FAMILY}`;
-      ctx.fillText(engine.pitchBanner.name, padX + 8, bannerY + 13);
-      ctx.fillStyle = '#E2E8F0';
-      ctx.font = `500 10px ${FONT_FAMILY}`;
-      ctx.fillText(engine.pitchBanner.subtitle, padX + 8, bannerY + 28, bannerW - 16);
-      bannerY += 44;
+      return;
+    }
+
+    if (engine.activeDragReason) {
+      drawStrip(engine.activeDragReason, {
+        fill: 'rgba(20, 24, 32, 0.9)',
+        stroke: 'rgba(248, 113, 113, 0.55)',
+        fg: '#FCA5A5',
+      });
+      return;
+    }
+
+    if (engine.nearbyFootStepHint && !isReading && !climber.isFalling && !climber.dynoFlight) {
+      const h = engine.nearbyFootStepHint;
+      drawStrip(`附近可踩「${h.holdLabel}」· 用${h.limbLabel}踩上`, {
+        fill: 'rgba(14, 30, 27, 0.92)',
+        stroke: 'rgba(52, 211, 153, 0.75)',
+        fg: '#D1FAE5',
+        dotColor: '#6EE7B7',
+      });
+      return;
+    }
+
+    if (engine.microWindow && !isReading) {
+      const mw = engine.microWindow;
+      const ratio = 1 - Math.max(0, Math.min(1, mw.timer / Math.max(0.1, mw.duration)));
+      const isSun = mw.kind === 'sunbreak';
+      drawStrip(`${mw.label} · ${mw.hint}`, {
+        fill: isSun ? 'rgba(29, 24, 16, 0.9)' : 'rgba(15, 28, 26, 0.9)',
+        stroke: isSun ? 'rgba(252, 211, 77, 0.65)' : 'rgba(110, 231, 183, 0.6)',
+        fg: isSun ? '#FEF3C7' : '#D1FAE5',
+        icon: isSun ? 'sun' : 'wind',
+        iconColor: isSun ? '#FCD34D' : '#6EE7B7',
+        progressRatio: ratio,
+        progressColor: isSun ? '#FCD34D' : '#6EE7B7',
+      });
+      return;
+    }
+
+    if (engine.pitchBanner && !isReading) {
+      const pb = engine.pitchBanner;
+      drawStrip(`P${pb.index + 1} · ${pb.name} · ${pb.subtitle}`, {
+        fill: pb.isCrux ? 'rgba(28, 22, 16, 0.9)' : 'rgba(20, 24, 32, 0.86)',
+        stroke: pb.isCrux ? 'rgba(251, 191, 36, 0.65)' : 'rgba(255, 255, 255, 0.2)',
+        fg: pb.isCrux ? '#FDE68A' : '#F1F5F9',
+      });
+      return;
+    }
+
+    if (engine.tutorial.active && !isReading) {
+      drawStrip(getTutorialText(engine.tutorial, engine.isFreeSolo), {
+        fill: 'rgba(20, 24, 32, 0.9)',
+        stroke: 'rgba(251, 191, 36, 0.62)',
+        fg: '#FDE68A',
+      });
+      return;
+    }
+
+    if (engine.tacticalHint && !isReading && !climber.isFalling && !engine.isDraggingLimb) {
+      drawStrip(engine.tacticalHint, {
+        fill: 'rgba(20, 24, 32, 0.9)',
+        stroke: 'rgba(56, 189, 248, 0.58)',
+        fg: '#BAE6FD',
+        onDismiss: () => engine.dismissTacticalHint(),
+      });
+      return;
     }
 
     if (engine.statusBanner) {
-      drawPanel(ctx, padX, bannerY, bannerW, 30, {
+      drawStrip(engine.statusBanner, {
         fill: 'rgba(20, 24, 32, 0.88)',
-        stroke: AMBER,
-        radius: 6,
+        stroke: 'rgba(245, 158, 11, 0.5)',
+        fg: '#FEF3C7',
       });
-      ctx.textAlign = 'left';
-      ctx.fillStyle = '#FEF3C7';
-      ctx.font = `600 11px ${FONT_FAMILY}`;
-      ctx.fillText(engine.statusBanner, padX + 8, bannerY + 16, bannerW - 16);
-      bannerY += 36;
+      return;
     }
 
-    if (engine.tacticalHint) {
-      drawPanel(ctx, padX, bannerY, bannerW, 42, {
-        fill: 'rgba(12, 74, 110, 0.9)',
-        stroke: '#7DD3FC',
-        radius: 6,
-      });
-      ctx.textAlign = 'left';
-      ctx.fillStyle = '#E0F2FE';
-      ctx.font = `600 11px ${FONT_FAMILY}`;
-      drawWrappedText(ctx, engine.tacticalHint, padX + 8, bannerY + 14, bannerW - 16, 14, 2);
-      bannerY += 48;
-    }
-
-    // Bottom Precision Control Bar (左手 / 右手 / 重心 / 左脚 / 右脚) — 100% parity with PC/Web GameHUD
-    const barH = 54;
-    const barY = h - bottomSafe - barH;
-    const barW = w - padX * 2;
-
-    // Breathing-lamp prompt above bottom bar when 1 foot released near a valid foothold
-    if (engine.nearbyFootStepHint) {
-      const pulse = 0.6 + 0.4 * Math.sin(nowMs * 0.008);
-      const hintH = 30;
-      const hintY = barY - hintH - 6;
-      drawPanel(ctx, padX, hintY, barW, hintH, {
-        fill: `rgba(21, 128, 61, ${0.78 + pulse * 0.16})`,
-        stroke: '#BBF7D0',
-        radius: 6,
-      });
-      ctx.textAlign = 'center';
-      ctx.fillStyle = '#FFFFFF';
-      ctx.font = `700 11px ${FONT_FAMILY}`;
-      ctx.fillText(
-        `● ${engine.nearbyFootStepHint.limbLabel}附近有${engine.nearbyFootStepHint.holdLabel} · 拖动踩稳省力`,
-        w * 0.5,
-        hintY + 16,
-        barW - 16
-      );
-    } else if (engine.activeDragReason) {
-      const hintH = 26;
-      const hintY = barY - hintH - 6;
-      drawPanel(ctx, padX, hintY, barW, hintH, {
-        fill: 'rgba(153, 27, 27, 0.9)',
-        stroke: '#FCA5A5',
-        radius: 6,
-      });
-      ctx.textAlign = 'center';
-      ctx.fillStyle = '#FEF2F2';
-      ctx.font = `600 11px ${FONT_FAMILY}`;
-      ctx.fillText(engine.activeDragReason, w * 0.5, hintY + 14, barW - 16);
-    }
-
-    // Quick Release / Recenter button when a node is explicitly selected
-    if (engine.selectedControlNode) {
-      const qY = barY - 38;
-      const selNode = engine.selectedControlNode;
-      if (selNode === 'pelvis') {
-        this.renderButton(
-          ctx,
-          'quick-recenter',
-          w * 0.5 - 58,
-          qY,
-          116,
-          32,
-          '重心一键回中',
-          () => engine.recenterPelvis(),
-          { fill: AMBER, fontSize: 12, bold: true }
-        );
-      } else if (climber.limbs[selNode].holdId !== null) {
-        this.renderButton(
-          ctx,
-          'quick-release',
-          w * 0.5 - 58,
-          qY,
-          116,
-          32,
-          `松开${CONTROL_NODE_LABELS[selNode]}`,
-          () => engine.releaseLimb(selNode),
-          { fill: '#FEE2E2', textColor: CRIMSON, borderColor: CRIMSON, fontSize: 12, bold: true }
-        );
+    // Inline Cues: Lean / Flow Combo / Swing Boost
+    if (!isReading && !climber.isFalling) {
+      const cues: string[] = [];
+      if (climber.leanBias === -1) cues.push('◀ 重心偏左');
+      else if (climber.leanBias === 1) cues.push('重心偏右 ▶');
+      const combo = climber.flowCombo ?? 0;
+      if (combo >= 3) cues.push(`岩间心流 ×${combo} · 省耐-10%`);
+      else if (combo === 2) cues.push(`连攀 ×${combo}`);
+      if ((climber.swingBoostTimer ?? 0) > 0.25) cues.push('摆荡增幅');
+      if (cues.length > 0) {
+        drawStrip(cues.join(' · '), {
+          fill: 'rgba(20, 24, 32, 0.78)',
+          fg: '#FDE68A',
+        });
+        return;
       }
     }
 
-    // Precision 5-node bar
-    drawPanel(ctx, padX, barY, barW, barH, {
-      fill: 'rgba(20, 24, 32, 0.88)',
-      stroke: INK,
-      radius: 8,
-    });
+    if (
+      hasHoldHintsEnabled(route) &&
+      engine.hoverInfo?.hold &&
+      !climber.isFalling &&
+      !engine.isDraggingLimb &&
+      !isReading
+    ) {
+      const h = engine.hoverInfo;
+      drawStrip(`${CONTROL_NODE_LABELS[h.suggestedLimb]} / ${h.stabilityHint}`, {
+        fill: 'rgba(20, 24, 32, 0.82)',
+        fg: h.reachable ? '#FCD34D' : h.dynoEligible ? '#7DD3FC' : '#CBD5E1',
+      });
+      return;
+    }
 
-    const nodes: ControlNodeId[] = ['leftHand', 'rightHand', 'pelvis', 'leftFoot', 'rightFoot'];
-    const gap = 5;
-    const nodeW = (barW - 10 - gap * (nodes.length - 1)) / nodes.length;
-    const pulsePhase = 0.5 + 0.5 * Math.sin(nowMs * 0.012);
+    if (engine.nearbyRecyclablePiton && !engine.isDraggingLimb && !isReading) {
+      drawStrip('轻点身旁岩钉可回收', {
+        fill: 'rgba(20, 24, 32, 0.82)',
+        fg: '#6EE7B7',
+      });
+      return;
+    }
 
-    nodes.forEach((nodeId, idx) => {
-      const nx = padX + 5 + idx * (nodeW + gap);
-      const ny = barY + 5;
-      const nh = barH - 10;
-      const isSelected = engine.selectedControlNode === nodeId;
-      const isOverlapped = engine.overlappingControlNodes.includes(nodeId);
-      const limb = nodeId === 'pelvis' ? null : climber.limbs[nodeId as LimbId];
-      const isCritical = limb !== null && limb.strain >= 0.72;
-      const isDangling = limb !== null && limb.holdId === null;
-
-      let fill = PAPER;
-      let border = INK;
-      let sub = nodeId === 'pelvis' ? '移重心' : isDangling ? '悬空' : '已抓';
-
-      if (isSelected) {
-        fill = AMBER;
-        border = '#FEF3C7';
-      } else if (isCritical) {
-        fill = pulsePhase > 0.5 ? '#FEE2E2' : '#FECACA';
-        border = CRIMSON;
-        sub = '过载!';
-      } else if (isDangling) {
-        fill = '#FEF9C3';
-        border = AMBER_DARK;
-      } else if (isOverlapped) {
-        border = AMBER;
-      }
-
-      this.renderButton(
-        ctx,
-        `ctrl-${nodeId}`,
-        nx,
-        ny,
-        nodeW,
-        nh,
-        CONTROL_NODE_LABELS[nodeId],
-        () => engine.selectControlNode(nodeId),
+    if (
+      isRouteBookSupported(route) &&
+      engine.betaRemainingCount > 0 &&
+      !climber.isFalling &&
+      !engine.isDraggingLimb &&
+      !isReading
+    ) {
+      drawStrip(
+        `${engine.roadbookFlowActive ? '路书节奏' : '自定路书'} · 第 ${engine.betaCursorStep} 步（余 ${engine.betaRemainingCount}/${engine.betaPins.length}）`,
         {
-          fill,
-          borderColor: border,
-          textColor: isCritical && !isSelected ? CRIMSON : INK,
-          fontSize: 12,
-          sublabel: sub,
-          bold: isSelected || isCritical || isDangling,
-          radius: 6,
+          fill: 'rgba(20, 24, 32, 0.82)',
+          fg: engine.roadbookFlowActive ? '#BAE6FD' : PAPER,
         }
       );
-    });
+    }
   }
 
-  // ==================== 4. ROADBOOK HUD ====================
-
-  private renderRoadbookHUD(
+  private renderContextualOverlapBar(
     ctx: CanvasRenderingContext2D,
     engine: ClimbingEngine,
-    vp: PlatformViewportMetrics
+    w: number,
+    h: number,
+    bottomSafe: number,
+    nowMs: number
   ): void {
-    const w = vp.width;
-    const h = vp.height;
-    const padX = 10;
-    const topY = Math.max(vp.safeAreaTop + 4, 18);
-    const bottomSafe = Math.max(vp.safeAreaBottom, 10);
+    const climber = engine.climber;
+    const nodes = engine.overlappingControlNodes;
+    const hasPelvis = nodes.includes('pelvis');
+    const pelvisShifted =
+      Math.hypot(climber.pelvisOffset?.x ?? 0, climber.pelvisOffset?.y ?? 0) > 3;
 
-    const cardW = Math.min(248, Math.max(185, w - vp.capsuleRightInset - padX - 8));
-    drawPanel(ctx, padX, topY, cardW, 56, {
-      fill: 'rgba(20, 24, 32, 0.9)',
-      stroke: AMBER,
-      radius: 8,
-    });
-    ctx.textAlign = 'left';
-    ctx.fillStyle = AMBER;
-    ctx.font = `700 13px ${FONT_FAMILY}`;
-    ctx.fillText(`路书读线 · 已标 ${engine.betaPins.length} 步`, padX + 10, topY + 20);
-    ctx.fillStyle = '#E2E8F0';
-    ctx.font = `500 11px ${FONT_FAMILY}`;
-    ctx.fillText('上下滑动览壁 · 点击岩点按序连线', padX + 10, topY + 40);
+    const pad = 4;
+    let gap = 4;
+    let btnW = 50;
+    let recenterW = hasPelvis && pelvisShifted ? 40 : 0;
+    const calcTotalW = () =>
+      pad * 2 +
+      nodes.length * btnW +
+      Math.max(0, nodes.length - 1) * gap +
+      (recenterW > 0 ? gap + recenterW : 0);
 
-    if (engine.statusBanner) {
-      drawPanel(ctx, padX, topY + 62, cardW, 28, {
-        fill: 'rgba(20, 24, 32, 0.86)',
-        stroke: AMBER,
-        radius: 6,
-      });
-      ctx.fillStyle = '#FEF3C7';
-      ctx.font = `600 11px ${FONT_FAMILY}`;
-      ctx.fillText(engine.statusBanner, padX + 8, topY + 76, cardW - 16);
+    const rightBound = w - 68;
+    const inlineLeftBound = 114;
+    const inlineAvail = Math.max(120, rightBound - inlineLeftBound);
+    let totalW = calcTotalW();
+    if (totalW > inlineAvail) {
+      btnW = 44;
+      gap = 3;
+      recenterW = hasPelvis && pelvisShifted ? 34 : 0;
+      totalW = calcTotalW();
     }
 
-    // Bottom 2-row Roadbook Toolbar
-    const barH = 100;
-    const barY = h - bottomSafe - barH;
-    const barW = w - padX * 2;
-    drawPanel(ctx, padX, barY, barW, barH, {
-      fill: 'rgba(20, 24, 32, 0.92)',
-      stroke: INK,
-      radius: 8,
+    const barH = 38;
+    const fitsInline = totalW <= inlineAvail;
+    const leftBound = fitsInline ? inlineLeftBound : 8;
+    const fullAvail = Math.max(140, rightBound - leftBound);
+    if (totalW > fullAvail) {
+      const extraSlots = recenterW > 0 ? 1 : 0;
+      const totalGap = pad * 2 + Math.max(0, nodes.length + extraSlots - 1) * gap;
+      const slotCount = nodes.length + (extraSlots > 0 ? 0.8 : 0);
+      btnW = Math.max(34, Math.floor((fullAvail - totalGap) / Math.max(1, slotCount)));
+      recenterW = extraSlots > 0 ? Math.max(28, Math.floor(btnW * 0.8)) : 0;
+      totalW = calcTotalW();
+    }
+
+    const bx = Math.max(leftBound, Math.min(rightBound - totalW, leftBound + (fullAvail - totalW) * 0.5));
+    // Lift bar above bottom-left altitude readout only when 4–5 overlapping nodes cannot fit between altitude & right rail
+    const by = fitsInline ? h - bottomSafe - barH : h - bottomSafe - 54 - barH;
+
+    drawBox(ctx, bx, by, totalW, barH, {
+      fill: 'rgba(20, 24, 32, 0.9)',
+      stroke: 'rgba(255, 255, 255, 0.2)',
+      lineWidth: 1,
     });
 
-    const row1Y = barY + 6;
-    const row2Y = barY + 52;
-    const rowH = 42;
-    const b4W = (barW - 22) / 4;
+    const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.015);
+    let nx = bx + pad;
+    const ny = by + pad;
+    const nh = barH - pad * 2;
 
-    this.renderButton(ctx, 'rb-up', padX + 5, row1Y, b4W, rowH, '上览', () => engine.jumpReadCamera('up'), {
-      fontSize: 12,
-    });
-    this.renderButton(
-      ctx,
-      'rb-down',
-      padX + 9 + b4W,
-      row1Y,
-      b4W,
-      rowH,
-      '下览',
-      () => engine.jumpReadCamera('down'),
-      { fontSize: 12 }
-    );
-    this.renderButton(
-      ctx,
-      'rb-undo',
-      padX + 13 + b4W * 2,
-      row1Y,
-      b4W,
-      rowH,
-      '撤回',
-      () => engine.undoBetaPin(),
-      { fontSize: 12, disabled: engine.betaPins.length === 0 }
-    );
-    this.renderButton(
-      ctx,
-      'rb-clear',
-      padX + 17 + b4W * 3,
-      row1Y,
-      b4W,
-      rowH,
-      '清空',
-      () => engine.clearBetaPins(),
-      { fontSize: 12, disabled: engine.betaPins.length === 0 }
-    );
+    for (const nodeId of nodes) {
+      const isPelvis = nodeId === 'pelvis';
+      const isSelected = engine.selectedControlNode === nodeId;
+      const limb = !isPelvis ? climber.limbs[nodeId as LimbId] : null;
+      const strain = limb ? Math.max(0, Math.min(1, limb.strain)) : 0;
+      const isCritical = !isPelvis && strain >= LIMB_STRAIN_CRITICAL;
+      const isElevated = !isPelvis && !isCritical && strain >= LIMB_STRAIN_ELEVATED;
 
-    const hasReview = Boolean(engine.roadbookRecord?.lastAttempt);
-    const b3W = (barW - 18) / 3;
-    this.renderButton(
-      ctx,
-      'rb-save',
-      padX + 5,
-      row2Y,
-      b3W,
-      rowH,
-      '存档路书',
-      () => engine.saveRoadbook(),
-      { fill: '#ECFDF5', textColor: EMERALD, fontSize: 12, bold: true }
-    );
-    this.renderButton(
-      ctx,
-      'rb-review',
-      padX + 9 + b3W,
-      row2Y,
-      b3W,
-      rowH,
-      hasReview ? '定位坠落' : '回攀位',
-      () => (hasReview ? engine.focusLastFall() : engine.jumpReadCamera('reset')),
-      { fill: PAPER, fontSize: 12 }
-    );
-    this.renderButton(
-      ctx,
-      'rb-go',
-      padX + 13 + b3W * 2,
-      row2Y,
-      b3W,
-      rowH,
-      '开始攀登',
-      () => engine.toggleRouteRead(),
-      { fill: AMBER, textColor: INK, fontSize: 13, bold: true }
-    );
+      let fill = 'rgba(255, 255, 255, 0.06)';
+      let stroke = 'rgba(255, 255, 255, 0.14)';
+      let fg = '#E2E8F0';
+      let dotColor = isPelvis
+        ? '#38BDF8'
+        : isCritical
+          ? '#FCA5A5'
+          : isElevated
+            ? '#FB923C'
+            : limb && limb.holdId === null
+              ? '#7DD3FC'
+              : '#FCD34D';
+
+      if (isCritical) {
+        fill = `rgba(220, 38, 38, ${0.26 + pulse * 0.24})`;
+        stroke = isSelected ? '#FCD34D' : '#F87171';
+        fg = '#FEF2F2';
+      } else if (isSelected) {
+        fill = isPelvis
+          ? 'rgba(14, 165, 233, 0.3)'
+          : isElevated
+            ? 'rgba(249, 115, 22, 0.3)'
+            : 'rgba(245, 158, 11, 0.3)';
+        stroke = isPelvis ? '#38BDF8' : isElevated ? '#FB923C' : '#FBBF24';
+        fg = isPelvis ? '#E0F2FE' : '#FEF3C7';
+      } else if (isElevated) {
+        fill = 'rgba(249, 115, 22, 0.2)';
+        stroke = 'rgba(251, 146, 60, 0.65)';
+        fg = '#FFEDD5';
+      }
+
+      drawBox(ctx, nx, ny, btnW, nh, { fill, stroke, lineWidth: isSelected || isCritical ? 1.4 : 1 });
+
+      // Status dot
+      ctx.beginPath();
+      ctx.arc(nx + 9, ny + nh * 0.5, 2.8, 0, Math.PI * 2);
+      ctx.fillStyle = dotColor;
+      ctx.fill();
+
+      ctx.textAlign = 'left';
+      ctx.fillStyle = fg;
+      ctx.font = `600 10.5px ${FONT_FAMILY}`;
+      ctx.fillText(CONTROL_NODE_LABELS[nodeId], nx + 16, ny + nh * 0.5);
+
+      // Bottom strain progress bar
+      if (isCritical || isElevated) {
+        ctx.fillStyle = isCritical ? '#F87171' : '#FB923C';
+        ctx.fillRect(nx + 1, ny + nh - 2.5, (btnW - 2) * strain, 2);
+      }
+
+      this.addHit(`ovl-${nodeId}`, nx, ny - 4, btnW, nh + 8, () => engine.selectControlNode(nodeId));
+      nx += btnW + gap;
+    }
+
+    if (recenterW > 0) {
+      drawBox(ctx, nx, ny, recenterW, nh, {
+        fill: 'rgba(8, 47, 73, 0.72)',
+        stroke: 'rgba(56, 189, 248, 0.42)',
+        lineWidth: 1,
+      });
+      ctx.textAlign = 'center';
+      ctx.fillStyle = '#BAE6FD';
+      ctx.font = `600 10px ${FONT_FAMILY}`;
+      ctx.fillText('回中', nx + recenterW * 0.5, ny + nh * 0.5);
+      this.addHit('ovl-recenter', nx, ny - 4, recenterW, nh + 8, () => engine.recenterPelvis());
+    }
   }
 
-  // ==================== 5. SUMMIT 3-ACT OVERLAY ====================
+  // ==================== 5. 3-ACT SUMMIT CEREMONY (1:1 SummitOverlay.tsx) ====================
 
-  private renderSummitOverlay(
+  private renderSummitCeremony(
     ctx: CanvasRenderingContext2D,
     engine: ClimbingEngine,
-    vp: PlatformViewportMetrics
+    vp: PlatformViewportMetrics,
+    nowMs: number
   ): void {
     const w = vp.width;
     const h = vp.height;
     const route = engine.world.route;
     const stage = engine.summitStage;
-    const bottomSafe = Math.max(vp.safeAreaBottom, 16);
+    const bottomSafe = Math.max(vp.safeAreaBottom + 14, 20);
+    const elapsedInStage = Math.max(0, nowMs - this.summitStageEnteredAtMs);
+    const fadeIn = Math.min(1, elapsedInStage / 500);
+    const canAdvance = elapsedInStage >= 550;
 
+    // Stage 0: PAN_REVEAL (Whisper-light arrival caption; full mountain panorama unobstructed)
     if (stage === 'PAN_REVEAL') {
-      // Pure cinematic panorama pull-back with minimal caption
-      drawPanel(ctx, w * 0.5 - 92, h - bottomSafe - 46, 184, 34, {
-        fill: 'rgba(20, 24, 32, 0.72)',
-        stroke: AMBER,
-        radius: 6,
-      });
+      const sp = engine.summitProgress;
+      const introAlpha =
+        sp < 0.13
+          ? 0
+          : sp < 0.21
+            ? (sp - 0.13) / 0.08
+            : sp < 0.34
+              ? 1
+              : Math.max(0, 1 - (sp - 0.34) / 0.1);
+      if (introAlpha <= 0.01) return;
+      ctx.save();
+      ctx.globalAlpha = introAlpha;
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.9)';
+      ctx.shadowBlur = 8;
       ctx.textAlign = 'center';
       ctx.fillStyle = '#FEF3C7';
-      ctx.font = `700 12px ${FONT_FAMILY}`;
-      ctx.fillText(`登顶 · ${route.name}`, w * 0.5, h - bottomSafe - 29);
+      ctx.font = `600 11px ${FONT_FAMILY}`;
+      ctx.fillText(`${engine.displayClimberName} · 已登峰顶`, w * 0.5, h - bottomSafe - 30);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = `800 18px ${FONT_FAMILY}`;
+      ctx.fillText(route.name, w * 0.5, h - bottomSafe - 8);
+      ctx.restore();
       return;
     }
 
-    if (this.summitHideCard) {
-      drawPanel(ctx, w * 0.5 - 96, h - bottomSafe - 44, 192, 34, {
-        fill: 'rgba(20, 24, 32, 0.78)',
-        stroke: AMBER,
-        radius: 6,
-      });
-      ctx.textAlign = 'center';
-      ctx.fillStyle = '#FEF3C7';
-      ctx.font = `600 12px ${FONT_FAMILY}`;
-      ctx.fillText('轻触屏幕返回登顶结算', w * 0.5, h - bottomSafe - 27);
-      return;
-    }
-
-    const cardW = Math.min(340, w - 28);
-    const cardX = (w - cardW) * 0.5;
-
+    // Act 1: PIONEER_REVEAL (Full-screen atmospheric first-ascensionist monograph)
     if (stage === 'PIONEER_REVEAL') {
       const pioneer = getFirstAscentProfile(route);
-      const cardH = 224;
-      const cardY = h * 0.5 - cardH * 0.5;
-      drawPanel(ctx, cardX, cardY, cardW, cardH, {
-        fill: 'rgba(244, 237, 224, 0.95)',
-        stroke: AMBER_DARK,
-        lineWidth: 2,
-        radius: 10,
-        shadowOffset: 4,
-      });
-      ctx.textAlign = 'left';
-      ctx.fillStyle = AMBER_DARK;
-      ctx.font = `700 11px ${FONT_FAMILY}`;
-      ctx.fillText(`首攀档案 · ${pioneer.year} · ${route.name}`, cardX + 16, cardY + 24);
-      ctx.fillStyle = INK;
-      ctx.font = `800 15px ${FONT_FAMILY}`;
-      drawWrappedText(ctx, pioneer.pioneer, cardX + 16, cardY + 46, cardW - 32, 20, 2);
-      ctx.fillStyle = SLATE_TEXT;
-      ctx.font = `500 12px ${FONT_FAMILY}`;
-      drawWrappedText(ctx, pioneer.bio, cardX + 16, cardY + 94, cardW - 32, 18, 3);
-      ctx.fillStyle = INK;
-      ctx.font = `600 12px ${FONT_FAMILY}`;
-      drawWrappedText(ctx, pioneer.achievement, cardX + 16, cardY + 150, cardW - 32, 18, 3);
-      ctx.textAlign = 'center';
-      ctx.fillStyle = AMBER_DARK;
-      ctx.font = `700 12px ${FONT_FAMILY}`;
-      ctx.fillText('轻触屏幕继续 →', w * 0.5, cardY + cardH - 18);
-      return;
-    }
+      ctx.save();
+      ctx.globalAlpha = fadeIn;
+      const bg = ctx.createLinearGradient(0, 0, 0, h);
+      bg.addColorStop(0, 'rgba(11, 15, 23, 0.62)');
+      bg.addColorStop(0.5, 'rgba(11, 15, 23, 0.42)');
+      bg.addColorStop(1, 'rgba(11, 15, 23, 0.82)');
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, w, h);
 
-    if (stage === 'QUOTE_REVEAL') {
-      const quote = selectSummitQuote(route, engine.achievedStyle, engine.isFreeSolo);
-      const grade = engine.climbAssessment?.ratingGrade ?? 'S';
-      const cardH = 196;
-      const cardY = h * 0.5 - cardH * 0.5;
-      drawPanel(ctx, cardX, cardY, cardW, cardH, {
-        fill: 'rgba(20, 24, 32, 0.92)',
-        stroke: AMBER,
-        lineWidth: 2,
-        radius: 10,
-      });
+      const topY = Math.max(vp.capsuleBottom + 24, 72);
       ctx.textAlign = 'center';
-      ctx.fillStyle = AMBER;
-      ctx.font = `800 26px ${FONT_FAMILY}`;
-      ctx.fillText(`评级 ${grade}`, w * 0.5, cardY + 34);
-      ctx.fillStyle = '#F8FAFC';
-      ctx.font = `600 15px ${FONT_FAMILY}`;
-      ctx.fillText(quote.line1, w * 0.5, cardY + 78, cardW - 28);
-      ctx.fillText(quote.line2, w * 0.5, cardY + 104, cardW - 28);
-      ctx.fillStyle = '#94A3B8';
+      ctx.fillStyle = 'rgba(253, 230, 138, 0.88)';
+      ctx.font = `600 11px ${FONT_FAMILY}`;
+      ctx.fillText('第一幕 · 历史首攀者', w * 0.5, topY);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = `800 18px ${FONT_FAMILY}`;
+      ctx.fillText(route.name, w * 0.5, topY + 24);
+      ctx.fillStyle = '#CBD5E1';
       ctx.font = `500 11px ${FONT_FAMILY}`;
-      ctx.fillText(`—— ${quote.footnote}`, w * 0.5, cardY + 138, cardW - 28);
-      ctx.fillStyle = AMBER;
-      ctx.font = `700 12px ${FONT_FAMILY}`;
-      ctx.fillText('轻触查看完攀结算 →', w * 0.5, cardY + cardH - 20);
+      ctx.fillText(
+        [route.realName, route.location].filter(Boolean).join(' · '),
+        w * 0.5,
+        topY + 44,
+        w - 36
+      );
+
+      // Centerpiece monograph
+      const midY = h * 0.46 + (1 - fadeIn) * 12;
+      const textMaxW = Math.min(w - 44, 340);
+      ctx.fillStyle = '#FCD34D';
+      ctx.font = `700 12px ${MONO_FAMILY}`;
+      ctx.fillText(`${pioneer.year} · 首攀纪实`, w * 0.5, midY - 76);
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = `800 20px ${FONT_FAMILY}`;
+      const pLines = measureWrappedLines(ctx, pioneer.pioneer, textMaxW, 2);
+      let cy = drawWrappedLines(ctx, pLines, w * 0.5, midY - 46, 26);
+
+      ctx.fillStyle = 'rgba(203, 213, 225, 0.85)';
+      ctx.font = `500 11px ${FONT_FAMILY}`;
+      ctx.fillText(truncateText(ctx, pioneer.pioneerEn, textMaxW), w * 0.5, cy + 4);
+
+      // Gold hairline divider
+      ctx.fillStyle = 'rgba(253, 230, 138, 0.65)';
+      ctx.fillRect(w * 0.5 - 28, cy + 20, 56, 1);
+
+      ctx.fillStyle = 'rgba(241, 245, 249, 0.94)';
+      ctx.font = `500 13px ${FONT_FAMILY}`;
+      const bioLines = measureWrappedLines(ctx, pioneer.bio, textMaxW, 3);
+      cy = drawWrappedLines(ctx, bioLines, w * 0.5, cy + 42, 20);
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.16)';
+      ctx.fillRect(w * 0.5 - textMaxW * 0.45, cy + 12, textMaxW * 0.9, 1);
+      ctx.fillStyle = 'rgba(253, 230, 138, 0.85)';
+      ctx.font = `600 11px ${FONT_FAMILY}`;
+      ctx.fillText('历史成就', w * 0.5, cy + 30);
+
+      ctx.fillStyle = '#FFFBEB';
+      ctx.font = `500 13px ${FONT_FAMILY}`;
+      const achLines = measureWrappedLines(ctx, pioneer.achievement, textMaxW, 3);
+      drawWrappedLines(ctx, achLines, w * 0.5, cy + 52, 20);
+
+      if (canAdvance) {
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+        ctx.font = `600 12px ${FONT_FAMILY}`;
+        ctx.fillText('轻触屏幕，查看攀登评级', w * 0.5, h - bottomSafe - 8);
+      }
+      ctx.restore();
       return;
     }
 
-    // Stage 3: MODAL_READY Settlement Card
-    const cardH = 342;
-    const cardY = Math.max(vp.capsuleBottom + 10, h * 0.5 - cardH * 0.5);
-    drawPanel(ctx, cardX, cardY, cardW, cardH, {
-      fill: 'rgba(244, 237, 224, 0.96)',
-      stroke: INK,
-      lineWidth: 2,
-      radius: 10,
-      shadowOffset: 4,
-    });
+    // Act 2: QUOTE_REVEAL (Full-screen Rating Stamp + Poetic Mountaineering Verse)
+    if (stage === 'QUOTE_REVEAL') {
+      const assessment = engine.climbAssessment;
+      const isFreeSoloRun = engine.isFreeSolo || Boolean(assessment?.isFreeSolo);
+      const quote = selectSummitQuote(route, engine.achievedStyle, isFreeSoloRun);
+      const styleTitle =
+        engine.achievedStyle === 'onsight'
+          ? '盲攀零坠落'
+          : engine.achievedStyle === 'redpoint'
+            ? '红点零坠落'
+            : '完攀登顶';
 
+      ctx.save();
+      ctx.globalAlpha = fadeIn;
+      const bg = ctx.createLinearGradient(0, 0, 0, h);
+      bg.addColorStop(0, 'rgba(11, 15, 23, 0.62)');
+      bg.addColorStop(0.5, 'rgba(11, 15, 23, 0.44)');
+      bg.addColorStop(1, 'rgba(11, 15, 23, 0.82)');
+      ctx.fillStyle = bg;
+      ctx.fillRect(0, 0, w, h);
+
+      const topY = Math.max(vp.capsuleBottom + 24, 72);
+      ctx.textAlign = 'center';
+      ctx.fillStyle = 'rgba(253, 230, 138, 0.88)';
+      ctx.font = `600 11px ${FONT_FAMILY}`;
+      ctx.fillText('第二幕 · 攀登评级', w * 0.5, topY);
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = `800 18px ${FONT_FAMILY}`;
+      ctx.fillText(route.name, w * 0.5, topY + 24);
+      ctx.fillStyle = '#FEF3C7';
+      ctx.font = `500 11px ${MONO_FAMILY}`;
+      ctx.fillText(
+        `${styleTitle}${isFreeSoloRun ? ' · 徒手无保护' : ''} · ${route.grade} / ${route.heightM}m`,
+        w * 0.5,
+        topY + 44
+      );
+
+      const midY = h * 0.44 + (1 - fadeIn) * 12;
+      if (assessment) {
+        const stampImg = getWeChatUiImage(AssetRegistry.getRatingStampPath(assessment.ratingGrade));
+        if (stampImg) {
+          drawContainImage(ctx, stampImg, w * 0.5 - 40, midY - 96, 80, 80);
+        } else {
+          const st = RATING_BADGE_COLORS[assessment.ratingGrade];
+          drawBox(ctx, w * 0.5 - 38, midY - 94, 76, 76, {
+            fill: st.bg,
+            stroke: st.border,
+            lineWidth: 2,
+            shadowOffset: 4,
+            shadowColor: 'rgba(0, 0, 0, 0.55)',
+          });
+          ctx.fillStyle = st.fg;
+          ctx.font = `800 28px ${FONT_FAMILY}`;
+          ctx.fillText(assessment.ratingGrade, w * 0.5, midY - 64);
+          ctx.font = `700 11px ${MONO_FAMILY}`;
+          ctx.fillText(`${assessment.overallScore}分`, w * 0.5, midY - 34);
+        }
+
+        ctx.fillStyle = '#FDE68A';
+        ctx.font = `700 16px ${FONT_FAMILY}`;
+        ctx.fillText(assessment.ratingTitle, w * 0.5, midY + 4);
+        ctx.fillStyle = '#E2E8F0';
+        ctx.font = `600 11px ${MONO_FAMILY}`;
+        ctx.fillText(
+          `实评难度 ${assessment.assessedGrade} · ${assessment.gradeDeltaLabel}`,
+          w * 0.5,
+          midY + 26
+        );
+      }
+
+      ctx.fillStyle = 'rgba(253, 230, 138, 0.7)';
+      ctx.fillRect(w * 0.5 - 32, midY + 46, 64, 1);
+
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = `600 17px ${FONT_FAMILY}`;
+      ctx.fillText(quote.line1, w * 0.5, midY + 78, w - 36);
+      ctx.fillText(quote.line2, w * 0.5, midY + 108, w - 36);
+
+      ctx.fillStyle = 'rgba(254, 243, 199, 0.85)';
+      ctx.font = `500 11px ${FONT_FAMILY}`;
+      ctx.fillText(`— ${quote.footnote} —`, w * 0.5, midY + 140, w - 36);
+      ctx.fillStyle = '#CBD5E1';
+      ctx.fillText(`—— ${engine.displayClimberName}`, w * 0.5, midY + 162);
+
+      if (canAdvance) {
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.88)';
+        ctx.font = `600 12px ${FONT_FAMILY}`;
+        ctx.fillText('轻触屏幕，点亮徽章并复盘', w * 0.5, h - bottomSafe - 8);
+      }
+      ctx.restore();
+      return;
+    }
+
+    // Hidden Card Panorama View Mode (2 floating bottom-right buttons: 轨迹回放/返回全景 & 显示复盘)
+    if (this.summitHideCard) {
+      const bH = 42;
+      const bY = h - bottomSafe - bH;
+      const b2W = 86;
+      const b1W = 94;
+      const b2X = w - 12 - b2W;
+      const b1X = b2X - 8 - b1W;
+
+      drawBox(ctx, b1X, bY, b1W, bH, {
+        fill: ORANGE,
+        stroke: INK,
+        lineWidth: 2,
+        shadowOffset: 3,
+      });
+      drawWxIcon(ctx, engine.isPlayingTrail ? 'square' : 'play', b1X + 18, bY + 21, 12, '#FFFFFF');
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = `700 12px ${FONT_FAMILY}`;
+      ctx.fillText(engine.isPlayingTrail ? '返回全景' : '轨迹回放', b1X + 30, bY + 21);
+      this.addHit('sum-float-trail', b1X, bY, b1W, bH, () => engine.toggleTrailPlayback());
+
+      drawBox(ctx, b2X, bY, b2W, bH, {
+        fill: PAPER,
+        stroke: INK,
+        lineWidth: 2,
+        shadowOffset: 3,
+      });
+      ctx.textAlign = 'center';
+      ctx.fillStyle = INK;
+      ctx.font = `700 12px ${FONT_FAMILY}`;
+      ctx.fillText('显示复盘', b2X + b2W * 0.5, bY + 21);
+      this.addHit('sum-float-show', b2X, bY, b2W, bH, () => {
+        this.summitHideCard = false;
+      });
+      return;
+    }
+
+    // Act 3: MODAL_READY (Illuminated Medallion Showcase + 7-Metric Climb Review + Full Actions)
     const assessment = engine.climbAssessment;
-    const styleLabel =
+    const isFreeSoloCleared = engine.isFreeSolo || Boolean(assessment?.isFreeSolo);
+    const badge = this.badgeById.get(route.id) ?? BADGES[0];
+    const styleTitle =
       engine.achievedStyle === 'onsight'
         ? '盲攀零坠落'
         : engine.achievedStyle === 'redpoint'
           ? '红点零坠落'
-          : '成功登顶';
+          : '完攀登顶';
 
+    const topSafe = Math.max(vp.capsuleBottom + 8, 22);
+    const modalW = Math.min(w - 22, 390);
+    const modalH = Math.min(h - topSafe - bottomSafe, 540);
+    const mx = (w - modalW) * 0.5;
+    const my = topSafe + (h - topSafe - bottomSafe - modalH) * 0.5;
+
+    drawBox(ctx, mx, my, modalW, modalH, {
+      fill: PAPER,
+      stroke: INK,
+      lineWidth: 2,
+      shadowOffset: 6,
+    });
+
+    this.modalScroll.rect = { x: mx + 2, y: my + 2, w: modalW - 4, h: modalH - 4 };
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(mx + 2, my + 2, modalW - 4, modalH - 4);
+    ctx.clip();
+
+    const cx = mx + 16;
+    const cw = modalW - 32;
+    let cy = my + 16 - this.modalScroll.y;
+    const startY = cy;
+
+    // Header
     ctx.textAlign = 'left';
-    ctx.fillStyle = AMBER_DARK;
+    ctx.fillStyle = INK;
+    ctx.font = `800 19px ${FONT_FAMILY}`;
+    ctx.fillText(truncateText(ctx, route.name, cw - 110), cx, cy + 12);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = SLATE_TEXT;
+    ctx.font = `700 11px ${MONO_FAMILY}`;
+    const hdrMeta = `${route.grade} · ${route.heightM}m${assessment ? ` · ${assessment.ratingGrade}` : ''}`;
+    ctx.fillText(hdrMeta, cx + cw, cy + 12);
+    ctx.fillStyle = 'rgba(20, 24, 32, 0.15)';
+    ctx.fillRect(cx, cy + 28, cw, 1);
+    cy += 38;
+
+    // Illuminated Badge Showcase with Radial Glow
+    const litT = Math.min(1, elapsedInStage / 550);
+    const badgeScale = 0.86 + 0.14 * litT;
+    const badgeSize = 80 * badgeScale;
+    const bx = mx + modalW * 0.5;
+    const by = cy + 44;
+
+    ctx.save();
+    ctx.globalAlpha = 0.78 * litT;
+    const halo = ctx.createRadialGradient(bx, by, 10, bx, by, 58);
+    halo.addColorStop(0, `${badge.accentColor}88`);
+    halo.addColorStop(0.55, 'rgba(245, 158, 11, 0.25)');
+    halo.addColorStop(1, 'rgba(245, 158, 11, 0)');
+    ctx.fillStyle = halo;
+    ctx.beginPath();
+    ctx.arc(bx, by, 58, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+
+    drawRouteMedallionCanvas(ctx, badge, bx - badgeSize * 0.5, by - badgeSize * 0.5, badgeSize, {
+      unlocked: true,
+      bestStyle: engine.achievedStyle,
+      isFreeSoloCleared,
+    });
+
+    ctx.textAlign = 'center';
+    ctx.fillStyle = ORANGE;
     ctx.font = `700 11px ${FONT_FAMILY}`;
     ctx.fillText(
-      `${styleLabel}${engine.isFreeSolo ? ' · 徒手独攀' : ''}${engine.newlyUnlockedBadge ? ' · 新徽章解锁!' : ''}`,
-      cardX + 16,
-      cardY + 24
+      `${engine.newlyUnlockedBadge ? '徽章新点亮' : '徽章已点亮'} · ${styleTitle}${isFreeSoloCleared ? ' · 徒手' : ''}`,
+      bx,
+      cy + 98
     );
     ctx.fillStyle = INK;
     ctx.font = `800 18px ${FONT_FAMILY}`;
-    ctx.fillText(`${route.name}（${route.grade}）`, cardX + 16, cardY + 48);
+    ctx.fillText(badge.title, bx, cy + 120);
+    if (badge.emblemMotto) {
+      ctx.fillStyle = SLATE_MUTED;
+      ctx.font = `500 11px ${FONT_FAMILY}`;
+      ctx.fillText(truncateText(ctx, badge.emblemMotto, cw), bx, cy + 139);
+    }
+    cy += 156;
 
-    // Rating Box
-    drawPanel(ctx, cardX + cardW - 70, cardY + 14, 54, 48, {
-      fill: AMBER,
-      stroke: INK,
-      radius: 6,
-    });
-    ctx.textAlign = 'center';
-    ctx.fillStyle = INK;
-    ctx.font = `800 20px ${FONT_FAMILY}`;
-    ctx.fillText(assessment?.ratingGrade ?? 'S', cardX + cardW - 43, cardY + 38);
+    // 4-Column Primary Telemetry + 3-Column Assessment Telemetry
+    ctx.fillStyle = 'rgba(20, 24, 32, 0.15)';
+    ctx.fillRect(cx, cy, cw, 1);
+    cy += 12;
 
-    // 4 Stat Cells
-    const statY = cardY + 74;
-    const cellW = (cardW - 44) / 2;
-    const statItems = [
-      { k: '用时', v: formatClimbDuration(engine.stats.elapsedSec) },
-      { k: '移动步数', v: `${engine.stats.movesMade} 步` },
-      { k: '岩钉 / 冲坠', v: `${engine.stats.pitonsPlaced} 钉 · ${engine.stats.fallsCaught} 坠` },
-      { k: '综合评分', v: `${assessment?.overallScore ?? 90} 分` },
+    const row4 = [
+      { k: '耗时', v: formatClimbDuration(engine.stats.elapsedSec), color: INK },
+      { k: '步数', v: `${engine.stats.movesMade}`, color: INK },
+      isFreeSoloCleared
+        ? { k: '保护', v: '无保护', color: CRIMSON }
+        : { k: '岩钉', v: `${engine.stats.pitonsPlaced}`, color: INK },
+      isFreeSoloCleared
+        ? { k: '方式', v: '徒手独攀', color: AMBER_DARK }
+        : { k: '救险', v: `${engine.stats.fallsCaught}`, color: INK },
     ];
-    statItems.forEach((item, i) => {
-      const col = i % 2;
-      const row = Math.floor(i / 2);
-      const cx = cardX + 16 + col * (cellW + 12);
-      const cy = statY + row * 46;
-      drawPanel(ctx, cx, cy, cellW, 38, { fill: PAPER_ALT, stroke: '#CBD5E1', lineWidth: 1, radius: 6 });
-      ctx.textAlign = 'left';
-      ctx.fillStyle = SLATE_TEXT;
+    const col4W = cw / 4;
+    row4.forEach((m, i) => {
+      const mxCell = cx + i * col4W + col4W * 0.5;
+      ctx.fillStyle = SLATE_MUTED;
       ctx.font = `500 10px ${FONT_FAMILY}`;
-      ctx.fillText(item.k, cx + 8, cy + 12);
-      ctx.fillStyle = INK;
-      ctx.font = `700 13px ${FONT_FAMILY}`;
-      ctx.fillText(item.v, cx + 8, cy + 28);
+      ctx.fillText(m.k, mxCell, cy + 6);
+      ctx.fillStyle = m.color;
+      ctx.font = `700 12px ${MONO_FAMILY}`;
+      ctx.fillText(m.v, mxCell, cy + 23);
     });
+    cy += 38;
 
-    // Summary note
-    ctx.textAlign = 'left';
-    ctx.fillStyle = SLATE_TEXT;
-    ctx.font = `500 11px ${FONT_FAMILY}`;
-    drawWrappedText(
-      ctx,
-      assessment?.summaryNote ?? '以沉稳节奏完成整壁攀登。',
-      cardX + 16,
-      cardY + 178,
-      cardW - 32,
-      16,
-      2
-    );
-
-    // Action Buttons
-    const btnY1 = cardY + 216;
-    const btnY2 = cardY + 266;
-    const halfBtnW = (cardW - 42) / 2;
-
-    this.renderButton(
-      ctx,
-      'sum-trail',
-      cardX + 16,
-      btnY1,
-      halfBtnW,
-      40,
-      engine.isPlayingTrail ? '停止回放' : '回放轨迹',
-      () => engine.toggleTrailPlayback(),
-      { fill: PAPER_ALT, fontSize: 12 }
-    );
-    this.renderButton(
-      ctx,
-      'sum-share',
-      cardX + 26 + halfBtnW,
-      btnY1,
-      halfBtnW,
-      40,
-      '分享战绩',
-      () =>
-        triggerWeChatShare(
-          `我在《野外攀岩模拟器》以${assessment?.ratingGrade ?? 'S'}级登顶${route.name}（${route.grade}）！`
-        ),
-      { fill: '#ECFDF5', textColor: EMERALD, fontSize: 12, bold: true }
-    );
-
-    const nextRoute = engine.getNextRoute();
-    if (nextRoute) {
-      this.renderButton(
-        ctx,
-        'sum-next',
-        cardX + 16,
-        btnY2,
-        halfBtnW,
-        44,
-        '挑战下一峰',
-        () => this.startRouteWithArt(engine, nextRoute),
-        { fill: AMBER, fontSize: 13, bold: true }
-      );
-    } else {
-      this.renderButton(
-        ctx,
-        'sum-replay',
-        cardX + 16,
-        btnY2,
-        halfBtnW,
-        44,
-        '再次攀登',
-        () => this.startRouteWithArt(engine, route),
-        { fill: AMBER, fontSize: 13, bold: true }
-      );
+    if (assessment) {
+      ctx.fillStyle = 'rgba(20, 24, 32, 0.1)';
+      ctx.fillRect(cx, cy, cw, 1);
+      cy += 10;
+      const row3 = [
+        { k: '均余体力', v: `${assessment.avgStaminaRemainingPct}%`, color: INK },
+        { k: '失误率', v: `${assessment.keyActionMistakeRatePct}%`, color: INK },
+        { k: '实评难度', v: assessment.assessedGrade, color: ORANGE },
+      ];
+      const col3W = cw / 3;
+      row3.forEach((m, i) => {
+        const mxCell = cx + i * col3W + col3W * 0.5;
+        ctx.fillStyle = SLATE_MUTED;
+        ctx.font = `500 10px ${FONT_FAMILY}`;
+        ctx.fillText(m.k, mxCell, cy + 6);
+        ctx.fillStyle = m.color;
+        ctx.font = `700 12px ${MONO_FAMILY}`;
+        ctx.fillText(m.v, mxCell, cy + 23);
+      });
+      cy += 38;
     }
 
-    this.renderButton(
-      ctx,
-      'sum-menu',
-      cardX + 26 + halfBtnW,
-      btnY2,
-      halfBtnW,
-      44,
-      '返回大厅',
-      () => engine.returnToTitle(),
-      { fill: PAPER, fontSize: 13 }
-    );
+    // Action Rows
+    ctx.fillStyle = 'rgba(20, 24, 32, 0.15)';
+    ctx.fillRect(cx, cy, cw, 1);
+    cy += 12;
 
-    // Small view panorama link
-    this.addHit('sum-view-bg', cardX + cardW * 0.5 - 60, cardY + cardH - 24, 120, 22, () => {
-      this.summitHideCard = true;
-    });
-    ctx.textAlign = 'center';
-    ctx.fillStyle = SLATE_TEXT;
-    ctx.font = `600 11px ${FONT_FAMILY}`;
-    ctx.fillText('隐藏面板欣赏全景', w * 0.5, cardY + cardH - 12);
+    const nextRoute = engine.getNextRoute();
+    const clipTop = my + 2;
+    const clipBottom = my + modalH - 2;
+    const drawModalBtn = (
+      id: string,
+      bxBtn: number,
+      byBtn: number,
+      bwBtn: number,
+      bhBtn: number,
+      label: string,
+      fill: string,
+      fg: string,
+      onTap: () => void,
+      shadow = 0
+    ) => {
+      drawBox(ctx, bxBtn, byBtn, bwBtn, bhBtn, {
+        fill,
+        stroke: INK,
+        lineWidth: 1.8,
+        shadowOffset: shadow,
+      });
+      ctx.textAlign = 'center';
+      ctx.fillStyle = fg;
+      ctx.font = `700 12px ${FONT_FAMILY}`;
+      ctx.fillText(label, bxBtn + bwBtn * 0.5, byBtn + bhBtn * 0.5);
+      this.addClippedHit(id, bxBtn, byBtn, bwBtn, bhBtn, clipTop, clipBottom, onTap);
+    };
+
+    if (nextRoute && !route.isDailyChallenge) {
+      drawModalBtn(
+        'sum-next',
+        cx,
+        cy,
+        cw,
+        42,
+        `挑战下一线 · ${nextRoute.name}`,
+        ORANGE,
+        '#FFFFFF',
+        () => this.startRouteWithArt(engine, nextRoute),
+        3
+      );
+      cy += 50;
+    }
+
+    const g2 = 8;
+    const w2 = (cw - g2) / 2;
+    drawModalBtn(
+      'sum-pano',
+      cx,
+      cy,
+      w2,
+      40,
+      '欣赏全景',
+      INK,
+      PAPER,
+      () => {
+        this.summitHideCard = true;
+        if (engine.isPlayingTrail) engine.toggleTrailPlayback();
+      }
+    );
+    drawModalBtn(
+      'sum-trail',
+      cx + w2 + g2,
+      cy,
+      w2,
+      40,
+      '轨迹回放',
+      '#FFFFFF',
+      INK,
+      () => {
+        this.summitHideCard = true;
+        if (!engine.isPlayingTrail) engine.toggleTrailPlayback();
+      }
+    );
+    cy += 48;
+
+    // 3rd row: 复盘路书 (if supported) + 重攀 + 选线
+    const supportsBook = isRouteBookSupported(route);
+    if (supportsBook) {
+      const g3 = 6;
+      const w3 = (cw - g3 * 2) / 3;
+      drawModalBtn('sum-roadbook', cx, cy, w3, 38, '复盘路书', '#FFFFFF', INK, () => {
+        engine.reviewRoadbookFromResult();
+      });
+      drawModalBtn('sum-restart', cx + w3 + g3, cy, w3, 38, '重攀', '#FFFFFF', INK, () => {
+        this.startRouteWithArt(engine, route);
+      });
+      drawModalBtn('sum-menu', cx + (w3 + g3) * 2, cy, w3, 38, '选线', PAPER_ALT, INK, () => {
+        engine.returnToTitle();
+      });
+    } else {
+      drawModalBtn('sum-restart', cx, cy, w2, 38, '重攀', '#FFFFFF', INK, () => {
+        this.startRouteWithArt(engine, route);
+      });
+      drawModalBtn('sum-menu', cx + w2 + g2, cy, w2, 38, '选线', PAPER_ALT, INK, () => {
+        engine.returnToTitle();
+      });
+    }
+    cy += 46;
+
+    // Share Button for WeChat social sharing
+    drawModalBtn(
+      'sum-share',
+      cx,
+      cy,
+      cw,
+      36,
+      '分享登顶战绩给好友',
+      '#ECFDF5',
+      EMERALD,
+      () => {
+        triggerWeChatShare(
+          `我在《野外攀岩模拟器》以${assessment?.ratingGrade ?? 'S'}级登顶${route.name}（${route.grade}）！`
+        );
+      }
+    );
+    cy += 46;
+
+    const totalH = cy - startY + 12;
+    this.modalScroll.max = Math.max(0, totalH - (modalH - 4));
+    this.modalScroll.y = Math.max(0, Math.min(this.modalScroll.max, this.modalScroll.y));
+    ctx.restore();
+    this.drawScrollbar(ctx, this.modalScroll);
   }
 
-  // ==================== 6. FALLEN OVERLAY ====================
+  // ==================== 6. FALLEN COACHING REVIEW MODAL (1:1 SummitOverlay FALLEN) ====================
 
-  private renderFallenOverlay(
+  private renderFallenReviewModal(
     ctx: CanvasRenderingContext2D,
     engine: ClimbingEngine,
     vp: PlatformViewportMetrics
@@ -1574,118 +3694,290 @@ export class WxCanvasUI {
     const w = vp.width;
     const h = vp.height;
     const route = engine.world.route;
-    const cardW = Math.min(336, w - 28);
-    const cardH = 294;
-    const cardX = (w - cardW) * 0.5;
-    const cardY = Math.max(vp.capsuleBottom + 12, h * 0.5 - cardH * 0.5);
+    const isFreeSolo = engine.isFreeSolo;
+    const genderLabel = engine.climberGender === 'female' ? '女' : '男';
 
-    ctx.fillStyle = 'rgba(20, 24, 32, 0.55)';
+    const rawProg = (engine.stats.maxAltitudeM / Math.max(1, route.heightM)) * 100;
+    const progressPct =
+      engine.stats.maxAltitudeM <= 0.05 ? 0 : Math.min(99, Math.max(1, Math.round(rawProg)));
+    const remainingM = Math.max(0.1, route.heightM - engine.stats.maxAltitudeM);
+
+    const stageInfo =
+      progressPct < 20
+        ? {
+            label: '起攀适应段',
+            summary: `本次已攀登 ${progressPct}%（最高 ${engine.stats.maxAltitudeM.toFixed(1)}m），起步阶段容易手比脚快，刚离地就靠小臂硬拉容易失衡。`,
+          }
+        : progressPct < 50
+          ? {
+              label: '中下段节奏期',
+              summary: `本次已攀登 ${progressPct}%（最高 ${engine.stats.maxAltitudeM.toFixed(1)}m），已打开起攀节奏，放慢频率多用双脚蹬踩能走得更远。`,
+            }
+          : progressPct < 80
+            ? {
+                label: '中上段难点区',
+                summary: `本次已攀登 ${progressPct}%（最高 ${engine.stats.maxAltitudeM.toFixed(1)}m），已挺进核心攻坚段！越往高处越吃重心与角度控制。`,
+              }
+            : {
+                label: '冲顶临门一脚',
+                summary: `本次已攀登 ${progressPct}%（距顶峰仅差 ${remainingM.toFixed(1)}m）！高空泵臂叠加冲顶心切，最后几步更需踩稳脚点。`,
+              };
+
+    const diag = engine.fallDiagnosis ?? '';
+    const tips = getFallTechniqueTips(diag, isFreeSolo, engine.stats.pitonsPlaced, progressPct);
+
+    // Dim backdrop
+    ctx.fillStyle = 'rgba(20, 24, 32, 0.74)';
     ctx.fillRect(0, 0, w, h);
 
-    drawPanel(ctx, cardX, cardY, cardW, cardH, {
+    const topSafe = Math.max(vp.capsuleBottom + 8, 20);
+    const bottomSafe = Math.max(vp.safeAreaBottom + 10, 14);
+    const modalW = Math.min(w - 22, 400);
+    const modalH = Math.min(h - topSafe - bottomSafe, 620);
+    const mx = (w - modalW) * 0.5;
+    const my = topSafe + (h - topSafe - bottomSafe - modalH) * 0.5;
+
+    drawBox(ctx, mx, my, modalW, modalH, {
       fill: PAPER,
-      stroke: CRIMSON,
+      stroke: INK,
       lineWidth: 2,
-      radius: 10,
-      shadowOffset: 4,
+      shadowOffset: 6,
     });
 
+    this.modalScroll.rect = { x: mx + 2, y: my + 2, w: modalW - 4, h: modalH - 4 };
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(mx + 2, my + 2, modalW - 4, modalH - 4);
+    ctx.clip();
+
+    const cx = mx + 14;
+    const cw = modalW - 28;
+    let cy = my + 14 - this.modalScroll.y;
+    const startY = cy;
+
+    // Header Metadata
     ctx.textAlign = 'left';
     ctx.fillStyle = CRIMSON;
-    ctx.font = `800 18px ${FONT_FAMILY}`;
-    ctx.fillText('坠落中止', cardX + 16, cardY + 28);
-    ctx.fillStyle = SLATE_TEXT;
-    ctx.font = `600 12px ${FONT_FAMILY}`;
+    ctx.font = `700 10.5px ${FONT_FAMILY}`;
     ctx.fillText(
-      `${route.name} · 最高 ${engine.stats.maxAltitudeM.toFixed(1)}m / ${route.heightM}m · ${engine.stats.movesMade} 步`,
-      cardX + 16,
-      cardY + 52
+      truncateText(
+        ctx,
+        `${isFreeSolo ? '徒手坠落 · 无保护' : '坠落复盘'} · ${engine.displayClimberName}（${genderLabel}）· ${route.name} ${route.grade}`,
+        cw
+      ),
+      cx,
+      cy + 6
     );
+    cy += 20;
 
-    // Fall Diagnosis Box
-    drawPanel(ctx, cardX + 16, cardY + 68, cardW - 32, 68, {
-      fill: '#FEF2F2',
-      stroke: '#FCA5A5',
+    ctx.fillStyle = INK;
+    ctx.font = `800 22px ${FONT_FAMILY}`;
+    ctx.fillText(isFreeSolo ? '徒手失手' : '失足脱手', cx, cy + 12);
+    const stW = ctx.measureText(stageInfo.label).width * 0.52 + 26;
+    drawBox(ctx, cx + cw - stW, cy + 1, stW, 22, {
+      fill: PAPER_ALT,
+      stroke: 'rgba(20, 24, 32, 0.25)',
       lineWidth: 1,
-      radius: 6,
     });
-    ctx.fillStyle = '#991B1B';
-    ctx.font = `600 12px ${FONT_FAMILY}`;
-    drawWrappedText(
-      ctx,
-      engine.fallDiagnosis ?? '失去支撑点坠落。建议在难点前打入岩钉或补充镁粉。',
-      cardX + 24,
-      cardY + 86,
-      cardW - 48,
-      17,
-      3
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#334155';
+    ctx.font = `600 10.5px ${FONT_FAMILY}`;
+    ctx.fillText(stageInfo.label, cx + cw - stW * 0.5, cy + 12);
+    cy += 34;
+
+    // Climbing Progress Panel
+    const progBoxH = 74;
+    drawBox(ctx, cx, cy, cw, progBoxH, { fill: PAPER_ALT, stroke: INK, lineWidth: 1.8 });
+    ctx.textAlign = 'left';
+    ctx.fillStyle = INK;
+    ctx.font = `700 11.5px ${FONT_FAMILY}`;
+    ctx.fillText('本次攀登进度', cx + 10, cy + 18);
+    ctx.textAlign = 'right';
+    ctx.fillStyle = ORANGE;
+    ctx.font = `800 19px ${MONO_FAMILY}`;
+    const pText = `${progressPct}%`;
+    ctx.fillText(pText, cx + cw - 10, cy + 18);
+    const pW = ctx.measureText(pText).width;
+    ctx.fillStyle = SLATE_TEXT;
+    ctx.font = `600 10px ${MONO_FAMILY}`;
+    ctx.fillText(
+      `(${engine.stats.maxAltitudeM.toFixed(1)}/${route.heightM}m)`,
+      cx + cw - 14 - pW,
+      cy + 19
     );
 
-    const hasCheckpoint = !engine.isFreeSolo && engine.climber.lastCheckpointY < 0;
-    const supportsBook = isRouteBookSupported(route);
-    const halfBtnW = (cardW - 42) / 2;
-    const row1Y = cardY + 152;
-    const row2Y = cardY + 204;
+    const pbX = cx + 10;
+    const pbY = cy + 36;
+    const pbW = cw - 20;
+    drawBox(ctx, pbX, pbY, pbW, 10, { fill: 'rgba(255, 255, 255, 0.85)', stroke: INK, lineWidth: 1 });
+    const grad = ctx.createLinearGradient(pbX, pbY, pbX + pbW, pbY);
+    grad.addColorStop(0, ORANGE);
+    grad.addColorStop(1, AMBER);
+    ctx.fillStyle = grad;
+    const fillPct = Math.max(progressPct, progressPct > 0 ? 3 : 0);
+    ctx.fillRect(pbX + 1, pbY + 1, ((pbW - 2) * fillPct) / 100, 8);
 
-    if (hasCheckpoint) {
-      this.renderButton(
-        ctx,
-        'fall-cp',
-        cardX + 16,
-        row1Y,
-        cardW - 32,
-        44,
-        '从最近休息台继续',
-        () => engine.respawnCheckpoint(),
-        { fill: AMBER, fontSize: 14, bold: true }
-      );
-    } else if (supportsBook) {
-      this.renderButton(
-        ctx,
-        'fall-book',
-        cardX + 16,
-        row1Y,
-        cardW - 32,
-        44,
-        '打开路书复盘改线',
-        () => engine.reviewRoadbookFromResult(),
-        { fill: '#E0F2FE', textColor: SKY, borderColor: SKY, fontSize: 13, bold: true }
-      );
-    } else {
-      this.renderButton(
-        ctx,
-        'fall-retry-main',
-        cardX + 16,
-        row1Y,
-        cardW - 32,
-        44,
-        '重新挑战本线路',
-        () => this.startRouteWithArt(engine, route),
-        { fill: AMBER, fontSize: 14, bold: true }
-      );
+    ctx.textAlign = 'left';
+    ctx.fillStyle = SLATE_TEXT;
+    ctx.font = `500 10px ${MONO_FAMILY}`;
+    ctx.fillText('起攀 0m', pbX, cy + 60);
+    ctx.textAlign = 'center';
+    ctx.fillText(`距顶峰还差 ${remainingM.toFixed(1)}m`, cx + cw * 0.5, cy + 60);
+    ctx.textAlign = 'right';
+    ctx.fillText(`峰顶 ${route.heightM}m`, cx + cw - 10, cy + 60);
+    cy += progBoxH + 10;
+
+    // 4-Column Run Telemetry
+    ctx.fillStyle = '#CBD5E1';
+    ctx.fillRect(cx, cy, cw, 1);
+    const runCols = [
+      { k: '耗时', v: formatClimbDuration(engine.stats.elapsedSec) },
+      { k: '步数', v: `${engine.stats.movesMade}` },
+      { k: isFreeSolo ? '保护' : '岩钉', v: isFreeSolo ? '无保护' : `${engine.stats.pitonsPlaced} 枚` },
+      { k: '救险', v: `${engine.stats.fallsCaught} 次` },
+    ];
+    const rcW = cw / 4;
+    runCols.forEach((c, idx) => {
+      const x0 = cx + idx * rcW;
+      ctx.textAlign = 'left';
+      ctx.fillStyle = SLATE_MUTED;
+      ctx.font = `500 9.5px ${FONT_FAMILY}`;
+      ctx.fillText(c.k, x0, cy + 12);
+      ctx.fillStyle = INK;
+      ctx.font = `700 11.5px ${MONO_FAMILY}`;
+      ctx.fillText(c.v, x0, cy + 28);
+    });
+    ctx.fillStyle = '#CBD5E1';
+    ctx.fillRect(cx, cy + 38, cw, 1);
+    cy += 48;
+
+    // Direct Diagnosis Card
+    if (diag) {
+      ctx.font = `500 11.5px ${FONT_FAMILY}`;
+      const dLines = measureWrappedLines(ctx, diag, cw - 18, 3);
+      const dH = dLines.length * 16 + 26;
+      drawBox(ctx, cx, cy, cw, dH, { fill: '#FEF2F2', stroke: '#FCA5A5', lineWidth: 1 });
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#991B1B';
+      ctx.font = `700 11px ${FONT_FAMILY}`;
+      ctx.fillText('直接诱因', cx + 9, cy + 13);
+      ctx.fillStyle = '#7F1D1D';
+      ctx.font = `500 11px ${FONT_FAMILY}`;
+      drawWrappedLines(ctx, dLines, cx + 9, cy + 30, 16);
+      cy += dH + 10;
     }
 
-    this.renderButton(
-      ctx,
-      'fall-restart',
-      cardX + 16,
-      row2Y,
-      halfBtnW,
-      44,
-      '重头攀登',
-      () => this.startRouteWithArt(engine, route),
-      { fill: PAPER_ALT, fontSize: 13, bold: true }
-    );
-    this.renderButton(
-      ctx,
-      'fall-menu',
-      cardX + 26 + halfBtnW,
-      row2Y,
-      halfBtnW,
-      44,
-      '返回大厅',
-      () => engine.returnToTitle(),
-      { fill: PAPER, fontSize: 13 }
-    );
+    // Stage Coach Summary
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#334155';
+    ctx.font = `500 11.5px ${FONT_FAMILY}`;
+    const sLines = measureWrappedLines(ctx, stageInfo.summary, cw, 3);
+    cy = drawWrappedLines(ctx, sLines, cx, cy + 6, 16) + 10;
+
+    // 2 Targeted Climbing Technique Advice Cards
+    let tipMeasureH = 26;
+    const renderedTips = tips.map((t) => {
+      ctx.font = `500 10.5px ${FONT_FAMILY}`;
+      const lines = measureWrappedLines(ctx, t.detail, cw - 20, 3);
+      tipMeasureH += 18 + lines.length * 15 + 6;
+      return { title: t.title, lines };
+    });
+    drawBox(ctx, cx, cy, cw, tipMeasureH, {
+      fill: 'rgba(255, 255, 255, 0.8)',
+      stroke: 'rgba(20, 24, 32, 0.2)',
+      lineWidth: 1,
+    });
+    ctx.textAlign = 'left';
+    ctx.fillStyle = INK;
+    ctx.font = `700 11px ${FONT_FAMILY}`;
+    ctx.fillText('实战攀岩技巧建议', cx + 10, cy + 14);
+    let ty = cy + 32;
+    for (const rt of renderedTips) {
+      ctx.fillStyle = AMBER_DARK;
+      ctx.font = `700 11px ${FONT_FAMILY}`;
+      ctx.fillText(rt.title, cx + 10, ty);
+      ty += 15;
+      ctx.fillStyle = '#334155';
+      ctx.font = `500 10.5px ${FONT_FAMILY}`;
+      ty = drawWrappedLines(ctx, rt.lines, cx + 10, ty, 15) + 6;
+    }
+    cy += tipMeasureH + 12;
+
+    // Action Buttons (ALL applicable buttons shown simultaneously!)
+    const clipTop = my + 2;
+    const clipBottom = my + modalH - 2;
+    const drawFallBtn = (
+      id: string,
+      bxBtn: number,
+      byBtn: number,
+      bwBtn: number,
+      bhBtn: number,
+      label: string,
+      fill: string,
+      fg: string,
+      onTap: () => void,
+      shadowColor?: string
+    ) => {
+      drawBox(ctx, bxBtn, byBtn, bwBtn, bhBtn, {
+        fill,
+        stroke: INK,
+        lineWidth: 1.8,
+        shadowOffset: shadowColor ? 3 : 0,
+        shadowColor,
+      });
+      ctx.textAlign = 'center';
+      ctx.fillStyle = fg;
+      ctx.font = `700 12px ${FONT_FAMILY}`;
+      ctx.fillText(label, bxBtn + bwBtn * 0.5, byBtn + bhBtn * 0.5);
+      this.addClippedHit(id, bxBtn, byBtn, bwBtn, bhBtn, clipTop, clipBottom, onTap);
+    };
+
+    if (engine.hasCheckpoint) {
+      drawFallBtn(
+        'fall-cp',
+        cx,
+        cy,
+        cw,
+        42,
+        '从最近休息台恢复',
+        ORANGE,
+        '#FFFFFF',
+        () => engine.respawnCheckpoint(),
+        INK
+      );
+      cy += 50;
+    }
+
+    if (isRouteBookSupported(route)) {
+      drawFallBtn(
+        'fall-roadbook',
+        cx,
+        cy,
+        cw,
+        42,
+        '复盘并修改路书',
+        INK,
+        PAPER,
+        () => engine.reviewRoadbookFromResult(),
+        ORANGE
+      );
+      cy += 50;
+    }
+
+    const g2 = 8;
+    const w2 = (cw - g2) / 2;
+    drawFallBtn('fall-restart', cx, cy, w2, 40, '从起点重攀', '#FFFFFF', INK, () => {
+      this.startRouteWithArt(engine, route);
+    });
+    drawFallBtn('fall-menu', cx + w2 + g2, cy, w2, 40, '返回选线', PAPER_ALT, INK, () => {
+      engine.returnToTitle();
+    });
+    cy += 48;
+
+    const totalH = cy - startY + 12;
+    this.modalScroll.max = Math.max(0, totalH - (modalH - 4));
+    this.modalScroll.y = Math.max(0, Math.min(this.modalScroll.max, this.modalScroll.y));
+    ctx.restore();
+    this.drawScrollbar(ctx, this.modalScroll);
   }
 }

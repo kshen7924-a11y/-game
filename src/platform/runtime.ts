@@ -8,6 +8,7 @@
  */
 
 export type PlatformKind = 'web' | 'wechat';
+export type PlatformImageLike = HTMLImageElement;
 
 export interface PlatformViewportMetrics {
   width: number;

@@ -70,6 +70,7 @@ import {
   RoadbookSavedSlot,
   RouteConfig,
   RouteId,
+  RoutePitchSection,
   RouteRoadbookRecord,
   SummitSequenceStage,
   TutorialState,
@@ -513,6 +514,7 @@ export class ClimbingEngine {
   public showAttemptReview = true;
   public overlappingControlNodes: ControlNodeId[] = [];
   public selectedControlNode: ControlNodeId | null = null;
+  public overlapSelectorPulseSeq = 0;
   public introActive = false;
   public introElapsedSec = 0;
   public weatherIncident: WeatherIncidentState | null = null;
@@ -636,6 +638,103 @@ export class ClimbingEngine {
 
   public get hasActiveDrag(): boolean {
     return this.activeLimbDrag !== null || this.activePelvisDrag !== null;
+  }
+
+  public get isDraggingLimb(): boolean {
+    return this.activeLimbDrag !== null;
+  }
+
+  public get introDurationSec(): number {
+    return INTRO_DURATION_SEC;
+  }
+
+  public get staminaRatePerSec(): number {
+    return this.staminaRate;
+  }
+
+  public get roadbookFlowActive(): boolean {
+    return this.roadbookFlowTimer > 0.2;
+  }
+
+  public get dynoProgress(): number | null {
+    return this.dynoCharge && this.dynoCharge.progress > 0.01 ? this.dynoCharge.progress : null;
+  }
+
+  public get onSpringHold(): boolean {
+    return isStandingOnSpringHold(this.climber, this.holdsMap);
+  }
+
+  public get hasCheckpoint(): boolean {
+    return !this.isFreeSolo && this.climber.lastCheckpointY < 0;
+  }
+
+  public get isPreClimbReading(): boolean {
+    return isRouteBookSupported(this.world.route) && this.isReadingRoute && this.stats.movesMade === 0;
+  }
+
+  public get hasSavedRoadbook(): boolean {
+    return (this.roadbookRecord?.savedPins ?? []).length > 0;
+  }
+
+  public get hasUnsavedRoadbook(): boolean {
+    return !pinsEqual(this.betaPins, this.roadbookRecord?.savedPins ?? []);
+  }
+
+  public get roadbookArchives(): RoadbookSavedSlot[] {
+    return this.roadbookRecord?.archives ?? [];
+  }
+
+  public get betaRemainingCount(): number {
+    return Math.max(0, this.betaPins.length - this.betaCursor);
+  }
+
+  public get betaCursorStep(): number {
+    return this.betaCursor + 1;
+  }
+
+  public get nearbyRecyclablePiton(): boolean {
+    return this.pitons.some(
+      (p) => !p.isRusty && p.integrity > 0 && dist(p, this.climber.torsoPos) <= 74
+    );
+  }
+
+  public get canShakeOut(): boolean {
+    const c = this.climber;
+    if (c.isFalling || c.isResting || c.isShakingOut || c.dynoFlight) return false;
+    const anchored = (['leftHand', 'rightHand', 'leftFoot', 'rightFoot'] as LimbId[]).filter(
+      (id) => c.limbs[id].holdId !== null
+    );
+    return (
+      anchored.length >= 3 &&
+      anchored.some((id) => !c.limbs[id].isHand) &&
+      anchored.filter((id) => c.limbs[id].isHand).length >= 2 &&
+      (c.stamina < 72 || c.limbs.leftHand.strain > 0.3 || c.limbs.rightHand.strain > 0.3)
+    );
+  }
+
+  public get pitchSections(): RoutePitchSection[] {
+    return this.world.pitchSections ?? [];
+  }
+
+  public get currentPitch(): RoutePitchSection | null {
+    const sections = this.pitchSections;
+    if (sections.length === 0) return null;
+    const ratio = Math.max(0, Math.min(1, this.stats.altitudeM / Math.max(1, this.world.route.heightM)));
+    return (
+      sections.find((p) => ratio >= p.minRatio && ratio < p.maxRatio) ??
+      sections[sections.length - 1] ??
+      null
+    );
+  }
+
+  public get bivouacRatios(): number[] {
+    return this.world.ledges
+      .filter((l) => l.isBivouac && l.id !== 'base-camp')
+      .map((l) => Math.max(0, Math.min(1, -l.y / Math.max(1, this.world.mountainHeight))));
+  }
+
+  public restartCurrentRoute(): void {
+    this.startRoute(this.world.route);
   }
 
   public setPaused(paused: boolean): void {

@@ -80,9 +80,11 @@ export interface WxMiniGameAPI {
   onTouchEnd(cb: (res: WxTouchEvent) => void): void;
   onTouchCancel(cb: (res: WxTouchEvent) => void): void;
 
-  // Lifecycle & Audio interruption
+  // Lifecycle, Resize & Audio interruption
   onShow?(cb: (res: unknown) => void): void;
   onHide?(cb: () => void): void;
+  onWindowResize?(cb: (res: { windowWidth: number; windowHeight: number }) => void): void;
+  offWindowResize?(cb?: (res: { windowWidth: number; windowHeight: number }) => void): void;
   onAudioInterruptionBegin?(cb: () => void): void;
   onAudioInterruptionEnd?(cb: () => void): void;
 
@@ -107,6 +109,7 @@ export interface WxMiniGameAPI {
   onKeyboardConfirm?(cb: (res: { value: string }) => void): void;
   offKeyboardConfirm?(cb?: (res: { value: string }) => void): void;
   onKeyboardComplete?(cb: (res: { value: string }) => void): void;
+  offKeyboardComplete?(cb?: (res: { value: string }) => void): void;
 
   // Subpackages & Remote CDN manifest
   loadSubpackage?(options: {
