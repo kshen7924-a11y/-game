@@ -606,14 +606,14 @@ export function TitleOverlay({
             {titleLogoUrl && !titleLogoFailed ? (
               <img
                 src={titleLogoUrl}
-                alt="孤山独影"
+                alt="野外攀岩模拟器"
                 referrerPolicy="no-referrer"
                 onError={() => setTitleLogoFailed(true)}
                 className="h-7 w-auto object-contain sm:h-9"
               />
             ) : (
               <h1 className="font-display text-xl font-bold tracking-tight text-[#141820] sm:text-3xl">
-                孤山独影
+                野外攀岩模拟器
               </h1>
             )}
             <span className="text-[11px] font-medium text-slate-600 font-mono-tabular sm:text-xs">

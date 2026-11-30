@@ -77,7 +77,7 @@ const SUMMIT_QUOTES: SummitQuote[] = [
   {
     line1: '所谓巅峰，并非征服了哪一座山，',
     line2: '而是在千仞绝壁之上，听见了自己沉稳的呼吸。',
-    footnote: '孤山独影 · 与天地同频',
+    footnote: '野外攀岩 · 与天地同频',
   },
   {
     line1: '每一步微小的重心转移，',
