@@ -63,6 +63,7 @@ export function getWeChatUiImage(url: string | null | undefined): PlatformImageL
     return null;
   }
 
+  const normalizedUrl = url.startsWith('/subpackages/') ? url.slice(1) : url;
   const entry: CachedUiImageEntry = { status: 'loading', img: null };
   uiImageCache.set(url, entry);
 
@@ -71,6 +72,8 @@ export function getWeChatUiImage(url: string | null | undefined): PlatformImageL
     entry.status = 'error';
     return null;
   }
+  // Keep strong reference while decoding so WeChat native GC cannot collect the in-flight image
+  entry.img = img;
 
   img.onload = () => {
     if (getImageLikeWidth(img) > 0 && getImageLikeHeight(img) > 0) {
@@ -78,18 +81,25 @@ export function getWeChatUiImage(url: string | null | undefined): PlatformImageL
       entry.img = img;
     } else {
       entry.status = 'error';
+      entry.img = null;
     }
   };
-  img.onerror = () => {
+  img.onerror = (err) => {
     entry.status = 'error';
+    entry.img = null;
+    if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+      console.warn('[WeChatArt] UI image decode failed:', normalizedUrl, err);
+    }
   };
-  img.src = url;
+  img.src = normalizedUrl;
   return null;
 }
 
 export interface WeChatSubpackageArtHook {
   registerSubpackageArtManifest?: (partial: Partial<ArtAssetManifest>) => void;
 }
+
+declare const GameGlobal: WeChatSubpackageArtHook | undefined;
 
 export function installWeChatArtRegistrationHook(): void {
   const registerFn = (partial: Partial<ArtAssetManifest>) => {
@@ -102,6 +112,9 @@ export function installWeChatArtRegistrationHook(): void {
   g.registerSubpackageArtManifest = registerFn;
   if (g.GameGlobal && typeof g.GameGlobal === 'object') {
     g.GameGlobal.registerSubpackageArtManifest = registerFn;
+  }
+  if (typeof GameGlobal !== 'undefined' && GameGlobal && typeof GameGlobal === 'object') {
+    GameGlobal.registerSubpackageArtManifest = registerFn;
   }
 }
 
@@ -128,13 +141,19 @@ export function loadWeChatSubpackage(name: string): Promise<boolean> {
           pendingSubpackages.delete(name);
           resolve(true);
         },
-        fail: () => {
+        fail: (err) => {
           pendingSubpackages.delete(name);
+          if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+            console.warn('[WeChatArt] loadSubpackage failed:', name, err);
+          }
           resolve(false);
         },
       });
-    } catch {
+    } catch (err) {
       pendingSubpackages.delete(name);
+      if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn('[WeChatArt] loadSubpackage threw:', name, err);
+      }
       resolve(false);
     }
   });

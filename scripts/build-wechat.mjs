@@ -125,7 +125,7 @@ function syncWebArtToSubpackages() {
       path.join(graniteRoot, 'walls', outName),
       {
         useConvert: canConvert,
-        convertArgs: ['-strip', '-interlace', 'Plane', '-quality', '84', '-resize', '1400x1400>'],
+        convertArgs: ['-strip', '-interlace', 'None', '-quality', '84', '-resize', '1400x1400>'],
       }
     );
     if (ok) {
@@ -183,7 +183,7 @@ function syncWebArtToSubpackages() {
       path.join(iceRoot, 'walls', outName),
       {
         useConvert: canConvert,
-        convertArgs: ['-strip', '-interlace', 'Plane', '-quality', '84', '-resize', '1400x1400>'],
+        convertArgs: ['-strip', '-interlace', 'None', '-quality', '84', '-resize', '1400x1400>'],
       }
     );
     if (ok) {
@@ -246,7 +246,7 @@ function syncWebArtToSubpackages() {
       path.join(summitsRoot, 'routes', outName),
       {
         useConvert: canConvert,
-        convertArgs: ['-strip', '-interlace', 'Plane', '-quality', '82', '-resize', '1200x1200>'],
+        convertArgs: ['-strip', '-interlace', 'None', '-quality', '82', '-resize', '1200x1200>'],
       }
     );
     if (ok) {

@@ -416,6 +416,12 @@ export function getImageLikeHeight(
 }
 
 /**
+ * Strong references to in-flight platform images so WeChat Android/HarmonyOS/iOS native
+ * `wx.createImage()` instances cannot be garbage-collected before `onload`/`onerror` fires.
+ */
+const pendingPlatformImages = new Set<HTMLImageElement>();
+
+/**
  * Loads an image URL via the active platform factory (`new Image()` on Web,
  * `wx.createImage()` on WeChat Mini Game). Empty URLs are silently skipped so
  * zero-large-image main packages render procedurally with zero network errors.
@@ -425,34 +431,46 @@ export function loadPlatformImage(
   onReady: (img: HTMLImageElement) => void
 ): void {
   if (!url || !url.trim()) return;
+  const isWx = isWeChatMiniGame();
+  const normalizedUrl = isWx && url.startsWith('/subpackages/') ? url.slice(1) : url;
   const img = createPlatformImage();
   if (!img) return;
-  try {
-    if ('decoding' in img) {
-      img.decoding = 'async';
+  if (!isWx) {
+    try {
+      if ('decoding' in img) {
+        img.decoding = 'async';
+      }
+    } catch {
+      // Ignore read-only image properties
     }
-  } catch {
-    // Some WeChat runtimes expose read-only image properties
   }
+  pendingPlatformImages.add(img);
   let settled = false;
+  const cleanup = () => {
+    pendingPlatformImages.delete(img);
+  };
   const finish = () => {
     if (settled) return;
     if (getImageLikeWidth(img) > 0 && getImageLikeHeight(img) > 0) {
       settled = true;
+      cleanup();
       onReady(img);
     }
   };
   img.onload = () => {
-    if (typeof img.decode === 'function') {
+    if (!isWx && typeof img.decode === 'function') {
       img.decode().then(finish).catch(finish);
     } else {
       finish();
     }
   };
-  img.onerror = () => {
-    // Graceful fallback to procedural art when CDN/subpackage asset is unavailable
+  img.onerror = (err) => {
+    cleanup();
+    if (isWx && typeof console !== 'undefined' && typeof console.warn === 'function') {
+      console.warn('[WeChatArt] Image decode failed:', normalizedUrl, err);
+    }
   };
-  img.src = url;
+  img.src = normalizedUrl;
   if (img.complete && getImageLikeWidth(img) > 0) {
     finish();
   }

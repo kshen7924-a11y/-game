@@ -311,8 +311,11 @@ export interface LimbDragState {
   originHoldId: string | null;
   startWorldPos: Vec2;
   targetPos: Vec2;
+  rawFingerWorldPos?: Vec2;
   aimWorldPos?: Vec2;
   snappedHold: Hold | null;
+  lastValidSnapHold?: Hold | null;
+  lastValidSnapAtMs?: number;
   canGrab: boolean;
   estimatedLoad?: number;
   failReason: string | null;

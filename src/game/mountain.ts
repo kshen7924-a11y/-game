@@ -1111,7 +1111,7 @@ export function getLevelGenerationStrategy(
       tier,
       label: tier === 1 ? '启蒙清晰主线（零陷阱 + 远景层次）' : '入门自然曲线（轻分岔 + 远景层次）',
       corePath: {
-        stepLen: 36 + (tier - 1) * 1.2,
+        stepLen: 41.0 + (tier - 1) * 1.2,
         corridorClarity: 'high',
         viableBranchCount: tier === 1 ? 0 : 1,
         staminaDilemmaForks: 0,
@@ -1148,7 +1148,7 @@ export function getLevelGenerationStrategy(
       tier,
       label: '初级进阶（轻横移 + 少量短死胡同）',
       corePath: {
-        stepLen: 37.5 + (tier - 3) * 1.0,
+        stepLen: 42.6 + (tier - 3) * 1.0,
         corridorClarity: 'medium',
         viableBranchCount: tier - 2,
         staminaDilemmaForks: tier === 4 ? 1 : 0,
@@ -1188,7 +1188,7 @@ export function getLevelGenerationStrategy(
       tier,
       label: '中级技术壁（折返横移 + 屋檐反扣 + 诱饵分岔）',
       corePath: {
-        stepLen: 39.2 + (tier - 5) * 0.8,
+        stepLen: 44.0 + (tier - 5) * 0.9,
         corridorClarity: 'tactical',
         viableBranchCount: tier - 3,
         staminaDilemmaForks: tier - 3,
@@ -1225,7 +1225,7 @@ export function getLevelGenerationStrategy(
       tier,
       label: '高级险关壁（钥匙孔桥 + 强横移门控 + 幻象岩岛）',
       corePath: {
-        stepLen: 40.8 + (tier - 7) * 0.7,
+        stepLen: 45.2 + (tier - 7) * 0.8,
         corridorClarity: 'tactical',
         viableBranchCount: tier - 4,
         staminaDilemmaForks: tier - 4,
@@ -1273,7 +1273,7 @@ export function getLevelGenerationStrategy(
           ? '大师二阶 · 绝壁隐脉（多层交织假路 + 耐力双选）'
           : '大师终阶 · 神山无痕巨壁（全壁高密隐线 + 复合路书试炼）',
     corePath: {
-      stepLen: 42.0 + masterLevel * 0.75,
+      stepLen: 46.2 + masterLevel * 0.7,
       corridorClarity: 'master_puzzle',
       viableBranchCount: 4 + masterLevel,
       staminaDilemmaForks: 4 + masterLevel,
@@ -2214,24 +2214,24 @@ export function generateMountain(route: RouteConfig): MountainWorld {
     return hold;
   };
 
-  const canPlaceHold = (x: number, y: number, minD = 26) => {
+  const canPlaceHold = (x: number, y: number, minD = 38) => {
     for (const existing of holds) {
       if (Math.hypot(existing.x - x, existing.y - y) < minD) return false;
     }
     return true;
   };
 
-  // Starting anchor holds around 0m base camp (preserved verbatim for tutorial & stable start)
-  pushHold(-22, -22, 'jug', 0, undefined, false, true, 'core_path');
-  pushHold(22, -24, 'jug', 0, undefined, false, true, 'core_path');
-  pushHold(-20, -64, 'jug', 0, undefined, false, true, 'core_path');
-  pushHold(22, -68, 'jug', 0, undefined, false, true, 'core_path');
-  pushHold(-38, -46, 'ledge', 0, undefined, false, true, 'core_path');
-  pushHold(38, -48, 'ledge', 0, undefined, false, true, 'core_path');
+  // Starting anchor holds around 0m base camp (widened cleanly for ergonomic touch separation while keeping 4-limb start & tutorial 100% reachable)
+  pushHold(-24, -20, 'jug', 0, undefined, false, true, 'core_path');
+  pushHold(24, -22, 'jug', 0, undefined, false, true, 'core_path');
+  pushHold(-24, -68, 'jug', 0, undefined, false, true, 'core_path');
+  pushHold(24, -70, 'jug', 0, undefined, false, true, 'core_path');
+  pushHold(-56, -46, 'ledge', 0, undefined, false, true, 'core_path');
+  pushHold(56, -48, 'ledge', 0, undefined, false, true, 'core_path');
 
   if (route.hasTutorial) {
-    pushHold(-16, -104, 'jug', 0, 13, false, true, 'core_path');
-    pushHold(22, -110, 'jug', 0, 13, false, true, 'core_path');
+    pushHold(-24, -114, 'jug', 0, 13.5, false, true, 'core_path');
+    pushHold(26, -118, 'jug', 0, 13.5, false, true, 'core_path');
   }
 
   // ============================================================================
@@ -2280,7 +2280,7 @@ export function generateMountain(route: RouteConfig): MountainWorld {
 
   // Build pitch anchors from base -> bivouacs -> summit
   const anchorPoints: Vec2[] = [
-    { x: 0, y: route.hasTutorial ? -120 : -82 },
+    { x: 0, y: route.hasTutorial ? -136 : -92 },
     ...ledges
       .filter((l) => l.isBivouac && l.id !== 'base-camp')
       .map((l) => ({ x: l.x, y: l.y })),
@@ -2464,7 +2464,7 @@ export function generateMountain(route: RouteConfig): MountainWorld {
     for (let s = 1; s <= steps; s++) {
       const t = s / steps;
       const ny = a.y + (b.y - a.y) * t;
-      if (ny > (route.hasTutorial ? -128 : -88) || ny < -mountainHeight + 28) {
+      if (ny > (route.hasTutorial ? -144 : -98) || ny < -mountainHeight + 28) {
         continue;
       }
       const nx = clampClimbX(a.x + (b.x - a.x) * t, ny, 38);
@@ -2551,14 +2551,14 @@ export function generateMountain(route: RouteConfig): MountainWorld {
 
         const kx = nx + (rng() - 0.5) * 6;
         const ky = ny + (rng() - 0.5) * 6;
-        if (canPlaceHold(kx, ky, 22)) {
+        if (canPlaceHold(kx, ky, 36)) {
           pushHold(kx, ky, kType, zone, baseRadius, isWetHold(kType, progress), kForceDownpull, 'core_path', kGrip);
         }
         // Compact low foot-chip only on launch & landing so hips can commit across the keyhole
         if (s === 1 || s === steps) {
-          const fx = nx - tDir * 18;
-          const fy = ny + 20;
-          if (fy < -26 && canPlaceHold(fx, fy, 22)) {
+          const fx = nx - tDir * 24;
+          const fy = ny + 28;
+          if (fy < -26 && canPlaceHold(fx, fy, 36)) {
             pushHold(fx, fy, 'crimp', zone, undefined, false, true, 'core_path');
           }
         }
@@ -2571,11 +2571,11 @@ export function generateMountain(route: RouteConfig): MountainWorld {
 
         const hx = nx + (rng() - 0.5) * 10;
         const hy = ny + (rng() - 0.5) * 8;
-        if (canPlaceHold(hx, hy, 24)) {
+        if (canPlaceHold(hx, hy, 38)) {
           pushHold(hx, hy, handType, zone, baseRadius, isWetHold(handType, progress), false, 'core_path', sideGrip);
         }
-        const fx = nx - tDir * (14 + rng() * 12);
-        const fy = ny + 20 + rng() * 10;
+        const fx = nx - tDir * (22 + rng() * 14);
+        const fy = ny + 26 + rng() * 10;
         const footType: HoldType =
           dynamicCycle && rng() < 0.6
             ? 'spring'
@@ -2584,7 +2584,7 @@ export function generateMountain(route: RouteConfig): MountainWorld {
               : tier >= 5
                 ? 'crack'
                 : 'jug';
-        if (fy < -24 && canPlaceHold(fx, fy, 24)) {
+        if (fy < -24 && canPlaceHold(fx, fy, 38)) {
           pushHold(fx, fy, footType, zone, baseRadius, isWetHold(footType, progress), true, 'core_path');
         }
       } else if (motif === 'roof_undercling' && tier >= 4) {
@@ -2592,10 +2592,10 @@ export function generateMountain(route: RouteConfig): MountainWorld {
         const side = prevSideSign;
         prevSideSign *= -1;
         const isMantleExit = s === steps;
-        const ux = nx + side * (10 + rng() * 12);
+        const ux = nx + side * (16 + rng() * 12);
         const uy = ny + (rng() - 0.5) * 6;
         const uType: HoldType = isMantleExit ? 'ledge' : rng() < 0.55 ? 'crack' : 'crimp';
-        if (canPlaceHold(ux, uy, 24)) {
+        if (canPlaceHold(ux, uy, 38)) {
           pushHold(
             ux,
             uy,
@@ -2608,46 +2608,46 @@ export function generateMountain(route: RouteConfig): MountainWorld {
             isMantleExit ? 'downpull' : 'undercling'
           );
         }
-        const ox = nx - side * (22 + rng() * 12);
-        const oy = ny + 14 + rng() * 10;
+        const ox = nx - side * (26 + rng() * 14);
+        const oy = ny + 22 + rng() * 10;
         const oType: HoldType = dynamicCycle ? 'spring' : pickMainType(true, progress);
-        if (oy < -24 && canPlaceHold(ox, oy, 24)) {
+        if (oy < -24 && canPlaceHold(ox, oy, 38)) {
           pushHold(ox, oy, oType, zone, baseRadius, isWetHold(oType, progress), false, 'core_path');
         }
       } else if (motif === 'asymmetric_crux' && tier >= 7) {
         // Single-sided alternating crux: breaks symmetry and rewards body-tension & high-steps
         const side = prevSideSign;
         prevSideSign *= -1;
-        const cx = nx + side * (16 + rng() * 14);
+        const cx = nx + side * (20 + rng() * 14);
         const cy = ny + (rng() - 0.5) * 8;
         let cType = pickMainType(true, progress);
         if (tremorCycle && rng() < tremorChance) cType = 'tremor';
         else if (swingCycle && rng() < 0.55) cType = 'swing';
-        if (canPlaceHold(cx, cy, 24)) {
+        if (canPlaceHold(cx, cy, 38)) {
           pushHold(cx, cy, cType, zone, baseRadius, isWetHold(cType, progress), false, 'core_path');
         }
         if (rng() < 0.48 || dynamicCycle) {
-          const sx = nx - side * (18 + rng() * 14);
-          const sy = ny + 12 + rng() * 12;
+          const sx = nx - side * (24 + rng() * 14);
+          const sy = ny + 18 + rng() * 12;
           const sType: HoldType = dynamicCycle ? 'spring' : pickMainType(false, progress);
-          if (sy < -24 && canPlaceHold(sx, sy, 24)) {
+          if (sy < -24 && canPlaceHold(sx, sy, 38)) {
             pushHold(sx, sy, sType, zone, baseRadius, isWetHold(sType, progress), false, 'core_path');
           }
         }
       } else {
-        // Clear, organic staggered climbing flow
+        // Clear, organic staggered climbing flow (widened spread & stagger for clean touch targets)
         const leadSide = prevSideSign;
         prevSideSign *= -1;
-        const spreadL = 14 + rng() * (tier <= 2 ? 12 : 20);
-        const spreadR = 14 + rng() * (tier <= 2 ? 12 : 20);
+        const spreadL = 18 + rng() * (tier <= 2 ? 10 : 14);
+        const spreadR = 18 + rng() * (tier <= 2 ? 10 : 14);
         const leadX = nx + leadSide * spreadL;
-        const leadY = ny - 4 + (rng() - 0.5) * 10;
+        const leadY = ny - 6 + (rng() - 0.5) * 8;
         let leadType = pickMainType(true, progress);
         if (dynamicCycle && rng() < 0.68) leadType = 'spring';
         else if (swingCycle && rng() < 0.62) leadType = 'swing';
         else if (tremorCycle && rng() < tremorChance) leadType = 'tremor';
 
-        if (canPlaceHold(leadX, leadY, 24)) {
+        if (canPlaceHold(leadX, leadY, 37)) {
           pushHold(leadX, leadY, leadType, zone, baseRadius, isWetHold(leadType, progress), false, 'core_path');
         }
 
@@ -2659,10 +2659,10 @@ export function generateMountain(route: RouteConfig): MountainWorld {
           rng() < strategy.corePath.asymmetricSkipChance;
         if (!skipCompanion) {
           const compX = nx - leadSide * spreadR;
-          const compY = ny + 10 + (rng() - 0.5) * 12;
+          const compY = ny + 14 + (rng() - 0.5) * 8;
           let compType = pickMainType(false, progress);
           if (dynamicCycle && leadType !== 'spring' && rng() < 0.6) compType = 'spring';
-          if (compY < -24 && canPlaceHold(compX, compY, 24)) {
+          if (compY < -24 && canPlaceHold(compX, compY, 37)) {
             pushHold(compX, compY, compType, zone, baseRadius, isWetHold(compType, progress), false, 'core_path');
           }
         }
@@ -2698,7 +2698,7 @@ export function generateMountain(route: RouteConfig): MountainWorld {
     const isSafeDetour = b % 2 === 0;
     const branchSteps = Math.max(
       4,
-      Math.round((Math.hypot(endNode.x - startNode.x, endNode.y - startNode.y) + maxBow * 1.15) / 42)
+      Math.round((Math.hypot(endNode.x - startNode.x, endNode.y - startNode.y) + maxBow * 1.15) / 49)
     );
 
     if (b < strategy.corePath.staminaDilemmaForks) {
@@ -2742,13 +2742,13 @@ export function generateMountain(route: RouteConfig): MountainWorld {
         else bType = 'spring';
       }
 
-      if (canPlaceHold(bx, by, 24)) {
+      if (canPlaceHold(bx, by, 38)) {
         pushHold(bx, by, bType, zone, undefined, isWetHold(bType, progress), false, 'core_path');
       }
-      if (arch > 0.65 && canPlaceHold(bx - dir * 18, by + 18, 24) && by + 18 < -30) {
+      if (arch > 0.65 && canPlaceHold(bx - dir * 26, by + 26, 38) && by + 26 < -30) {
         pushHold(
-          bx - dir * 18,
-          by + 18,
+          bx - dir * 26,
+          by + 26,
           isSafeDetour ? 'jug' : 'crimp',
           zone,
           undefined,
@@ -2765,15 +2765,93 @@ export function generateMountain(route: RouteConfig): MountainWorld {
   // ----------------------------------------------------------------------------
   for (const ledge of ledges) {
     if (ledge.id === 'base-camp') continue;
-    pushHold(ledge.x - ledge.width * 0.26, ledge.y - 4, 'ledge', 1, 14, false, true, 'core_path');
-    pushHold(ledge.x, ledge.y - 4, 'ledge', 1, 15, false, true, 'core_path');
-    pushHold(ledge.x + ledge.width * 0.26, ledge.y - 4, 'ledge', 1, 14, false, true, 'core_path');
-    if (canPlaceHold(ledge.x - 24, ledge.y + 32, 22)) {
-      pushHold(ledge.x - 24, ledge.y + 32, 'jug', 1, undefined, false, false, 'core_path');
+    const flankSpan = Math.min(ledge.width * 0.42, Math.max(38, ledge.width * 0.32));
+    if (canPlaceHold(ledge.x, ledge.y - 4, 34)) {
+      pushHold(ledge.x, ledge.y - 4, 'ledge', 1, 15, false, true, 'core_path');
     }
-    if (canPlaceHold(ledge.x + 24, ledge.y + 32, 22)) {
-      pushHold(ledge.x + 24, ledge.y + 32, 'jug', 1, undefined, false, false, 'core_path');
+    if (canPlaceHold(ledge.x - flankSpan, ledge.y - 4, 34)) {
+      pushHold(ledge.x - flankSpan, ledge.y - 4, 'ledge', 1, 14, false, true, 'core_path');
     }
+    if (canPlaceHold(ledge.x + flankSpan, ledge.y - 4, 34)) {
+      pushHold(ledge.x + flankSpan, ledge.y - 4, 'ledge', 1, 14, false, true, 'core_path');
+    }
+    if (canPlaceHold(ledge.x - 32, ledge.y + 38, 36)) {
+      pushHold(ledge.x - 32, ledge.y + 38, 'jug', 1, undefined, false, false, 'core_path');
+    }
+    if (canPlaceHold(ledge.x + 32, ledge.y + 38, 36)) {
+      pushHold(ledge.x + 32, ledge.y + 38, 'jug', 1, undefined, false, false, 'core_path');
+    }
+  }
+
+  // Graph-based core connectivity safeguard: guarantees 100% anatomically reachable path
+  // from 0m base camp to summit while preserving wide touch-friendly hold separation (>= 34 world px).
+  const maxCoreStep = tier <= 4 ? 68 : 72;
+  const summitLedgeRef = ledges.find((l) => l.isSummit);
+  const summitTargetY = summitLedgeRef ? summitLedgeRef.y + 40 : -mountainHeight + 80;
+  for (let pass = 0; pass < 36; pass++) {
+    const coreList = holds.filter((h) => !h.isDecoy);
+    const startSeeds = coreList.filter((h) => h.y >= -80);
+    const visited = new Set<string>(startSeeds.map((h) => h.id));
+    const q: Hold[] = [...startSeeds];
+    let highestReachY = 0;
+    while (q.length > 0) {
+      const cur = q.shift()!;
+      if (cur.y < highestReachY) highestReachY = cur.y;
+      for (const nxt of coreList) {
+        if (visited.has(nxt.id)) continue;
+        if (Math.hypot(nxt.x - cur.x, nxt.y - cur.y) <= maxCoreStep) {
+          visited.add(nxt.id);
+          q.push(nxt);
+        }
+      }
+    }
+    if (highestReachY <= summitTargetY) break;
+
+    // Find closest unvisited core hold to the reachable component and bridge the gap cleanly
+    let bestFrom: Hold | null = null;
+    let bestTo: Hold | null = null;
+    let bestGap = Infinity;
+    for (const u of coreList) {
+      if (!visited.has(u.id)) continue;
+      for (const v of coreList) {
+        if (visited.has(v.id)) continue;
+        const d = Math.hypot(v.x - u.x, v.y - u.y);
+        if (d < bestGap) {
+          bestGap = d;
+          bestFrom = u;
+          bestTo = v;
+        }
+      }
+    }
+    if (!bestFrom || !bestTo || bestGap <= maxCoreStep) break;
+
+    const neededSegs = Math.max(2, Math.ceil(bestGap / (maxCoreStep - 8)));
+    let bridged = false;
+    for (let k = 1; k < neededSegs; k++) {
+      const frac = k / neededSegs;
+      const mx = clampClimbX(bestFrom.x + (bestTo.x - bestFrom.x) * frac, bestFrom.y + (bestTo.y - bestFrom.y) * frac, 34);
+      const my = bestFrom.y + (bestTo.y - bestFrom.y) * frac;
+      const p = Math.max(0, Math.min(1, -my / mountainHeight));
+      const zone = p < 0.35 ? 0 : p < 0.7 ? 1 : 2;
+      const bridgeType = pickMainType(true, p);
+      if (canPlaceHold(mx, my, 34)) {
+        pushHold(mx, my, bridgeType, zone, tier === 1 ? 13.5 : undefined, false, false, 'core_path');
+        bridged = true;
+      } else {
+        // Try slight perpendicular nudge so bridge keeps >= 34 separation
+        const ang = Math.atan2(bestTo.y - bestFrom.y, bestTo.x - bestFrom.x) + Math.PI * 0.5;
+        for (const offset of [14, -14, 24, -24]) {
+          const nx2 = clampClimbX(mx + Math.cos(ang) * offset, my + Math.sin(ang) * offset, 34);
+          const ny2 = my + Math.sin(ang) * offset;
+          if (canPlaceHold(nx2, ny2, 34)) {
+            pushHold(nx2, ny2, bridgeType, zone, tier === 1 ? 13.5 : undefined, false, false, 'core_path');
+            bridged = true;
+            break;
+          }
+        }
+      }
+    }
+    if (!bridged) break;
   }
 
   // Immutable snapshot of 100% of core_path holds (spine + dilemma branches + bivouacs + summit)
@@ -2867,7 +2945,7 @@ export function generateMountain(route: RouteConfig): MountainWorld {
         tType = allowIce && r < 0.34 ? 'ice' : r < 0.64 ? 'crimp' : r < 0.84 ? 'fragile' : 'tremor';
       }
 
-      if (canPlaceHold(tx, ty, 24)) {
+      if (canPlaceHold(tx, ty, 40)) {
         const placed = pushHold(
           tx,
           ty,
@@ -2886,8 +2964,8 @@ export function generateMountain(route: RouteConfig): MountainWorld {
       // On Master tiers, sprout a realistic 2-3 hold secondary sub-branch mid-decoy to mask dead-ends
       if (tier >= 9 && s === 2 && lastPlaced) {
         const subDir = -dirX;
-        let subX = lastPlaced.x + subDir * (26 + rng() * 14);
-        let subY = lastPlaced.y - (26 + rng() * 10);
+        let subX = lastPlaced.x + subDir * (32 + rng() * 14);
+        let subY = lastPlaced.y - (32 + rng() * 10);
         const subLen = 2 + (rng() < 0.55 ? 1 : 0);
         for (let sb = 0; sb < subLen; sb++) {
           const sbBounds = getCliffBounds(subY, mountainHeight);
@@ -2900,7 +2978,7 @@ export function generateMountain(route: RouteConfig): MountainWorld {
             break;
           }
           if (minDistToList(subX, subY, coreHolds) < Math.max(82, minIso - 4)) break;
-          if (canPlaceHold(subX, subY, 24)) {
+          if (canPlaceHold(subX, subY, 40)) {
             const subProgress = Math.max(0, Math.min(1, -subY / mountainHeight));
             const subZone = subProgress < 0.35 ? 0 : subProgress < 0.7 ? 1 : 2;
             const subType: HoldType =
@@ -2926,14 +3004,14 @@ export function generateMountain(route: RouteConfig): MountainWorld {
             decoyHolds.push(subPlaced);
             placedIds.push(subPlaced.id);
           }
-          subX += subDir * (18 + rng() * 14);
-          subY -= 32 + rng() * 10;
+          subX += subDir * (22 + rng() * 14);
+          subY -= 38 + rng() * 12;
         }
       }
 
       // Drift cleanly away from the core corridor into blank alpine rock
-      tx += isGolden ? dirX * (16 + rng() * 14) : dirX * (20 + rng() * 16);
-      ty -= 35 + rng() * 11;
+      tx += isGolden ? dirX * (18 + rng() * 14) : dirX * (24 + rng() * 16);
+      ty -= 40 + rng() * 12;
     }
 
     if (lastPlaced && placedIds.length >= 2) {
@@ -3020,7 +3098,7 @@ export function generateMountain(route: RouteConfig): MountainWorld {
         if (
           minDistToList(candX, startY, coreHolds) >= decCfg.minDistFromCore &&
           minDistToList(candX, startY, decoyHolds) >= decCfg.minDistFromDecoy &&
-          canPlaceHold(candX, startY, 28)
+          canPlaceHold(candX, startY, 42)
         ) {
           startX = candX;
           break;
@@ -3043,7 +3121,7 @@ export function generateMountain(route: RouteConfig): MountainWorld {
       if (minDistToList(dx, dy, coreHolds) < decCfg.minDistFromCore) break;
       if (minDistToList(dx, dy, decoyHolds) < decCfg.minDistFromDecoy) break;
 
-      if (canPlaceHold(dx, dy, 26)) {
+      if (canPlaceHold(dx, dy, 42)) {
         const zone = p < 0.35 ? 0 : p < 0.7 ? 1 : 2;
         const r = rng();
         let dType: HoldType;
@@ -3070,8 +3148,8 @@ export function generateMountain(route: RouteConfig): MountainWorld {
       }
 
       // Climb organically along an outer rib and drift slightly outward before terminating
-      dx += driftSide * (6 + rng() * 14) + (rng() - 0.5) * 10;
-      dy -= 30 + rng() * 14;
+      dx += driftSide * (8 + rng() * 14) + (rng() - 0.5) * 10;
+      dy -= 38 + rng() * 14;
     }
   }
 
@@ -3098,7 +3176,7 @@ export function generateMountain(route: RouteConfig): MountainWorld {
         if (
           minDistToList(candX, islandY, coreHolds) >= Math.max(122, distCfg.minDistFromCore) &&
           minDistToList(candX, islandY, decoyHolds) >= distCfg.minDistFromDecoy &&
-          canPlaceHold(candX, islandY, 30)
+          canPlaceHold(candX, islandY, 42)
         ) {
           islandX = candX;
           break;
@@ -3111,9 +3189,9 @@ export function generateMountain(route: RouteConfig): MountainWorld {
     const zone = progress < 0.35 ? 0 : progress < 0.7 ? 1 : 2;
     const islandOffsets: Array<{ dx: number; dy: number; type: HoldType }> = [
       { dx: 0, dy: 0, type: 'ledge' },
-      { dx: -22, dy: -26, type: 'jug' },
-      { dx: 20, dy: -32, type: route.palette === 'glacial' ? 'ice' : 'crack' },
-      { dx: 4, dy: -56, type: tier >= 9 ? 'crimp' : 'jug' },
+      { dx: -32, dy: -32, type: 'jug' },
+      { dx: 30, dy: -38, type: route.palette === 'glacial' ? 'ice' : 'crack' },
+      { dx: 4, dy: -74, type: tier >= 9 ? 'crimp' : 'jug' },
     ];
     for (const off of islandOffsets) {
       const ix = islandX + off.dx + (rng() - 0.5) * 8;
@@ -3121,7 +3199,7 @@ export function generateMountain(route: RouteConfig): MountainWorld {
       if (Math.abs(ix) > maxX || iy > -46 || iy < -mountainHeight + 66) continue;
       if (minDistToList(ix, iy, coreHolds) < Math.max(122, distCfg.minDistFromCore)) continue;
       if (minDistToList(ix, iy, decoyHolds) < distCfg.minDistFromDecoy) continue;
-      if (!canPlaceHold(ix, iy, 24)) continue;
+      if (!canPlaceHold(ix, iy, 40)) continue;
 
       const r = off.type === 'ledge' ? 12.2 : off.type === 'jug' ? 10.8 : 9.4;
       pushHold(ix, iy, off.type, zone, r, false, off.type === 'ledge', 'far_distractor');
@@ -3155,11 +3233,11 @@ export function generateMountain(route: RouteConfig): MountainWorld {
     const veinSlope = rng() < 0.65 ? -0.42 : 0.36;
 
     for (let m = 0; m < clusterSize; m++) {
-      const ax = baseX + (m - (clusterSize - 1) * 0.5) * (24 + rng() * 14) + (rng() - 0.5) * 14;
-      const ay = baseY + (m - (clusterSize - 1) * 0.5) * (24 * veinSlope) + (rng() - 0.5) * 16;
+      const ax = baseX + (m - (clusterSize - 1) * 0.5) * (34 + rng() * 14) + (rng() - 0.5) * 14;
+      const ay = baseY + (m - (clusterSize - 1) * 0.5) * (32 * veinSlope) + (rng() - 0.5) * 16;
 
       if (Math.abs(ax) > fullWallHalfW || ay > -44 || ay < -mountainHeight + 66) continue;
-      if (!canPlaceHold(ax, ay, 28)) continue;
+      if (!canPlaceHold(ax, ay, 42)) continue;
       if (violatesIsolation(ax, ay)) continue;
 
       const zone = progress < 0.35 ? 0 : progress < 0.7 ? 1 : 2;
@@ -3223,10 +3301,10 @@ export function generateMountain(route: RouteConfig): MountainWorld {
         const dCore = minDistToList(sx, sy, coreHolds);
         // Blend right up to the edges of the main corridor (>= 58px) without overlapping core or bridging keyholes/tips
         if (
-          dCore >= 58 &&
+          dCore >= 60 &&
           !nearKeyhole(sx, sy) &&
           !bridgesDecoyTip(sx, sy) &&
-          canPlaceHold(sx, sy, 28)
+          canPlaceHold(sx, sy, 42)
         ) {
           const p = Math.max(0, Math.min(1, -sy / mountainHeight));
           const zone = p < 0.35 ? 0 : p < 0.7 ? 1 : 2;
@@ -3271,12 +3349,12 @@ export function generateMountain(route: RouteConfig): MountainWorld {
           );
         }
         sx += slopeDir * (lateralDrift + (rng() - 0.5) * 14);
-        sy -= 32 + rng() * 14;
+        sy -= 40 + rng() * 14;
       }
     }
 
     // 4c-ii: Dense organic micro-holds scattered across open rock faces to break up silhouette lines
-    const scatterTarget = 55 + masterLevel * 18;
+    const scatterTarget = 42 + masterLevel * 14;
     for (let sc = 0; sc < scatterTarget; sc++) {
       const progress = 0.05 + rng() * 0.89;
       const sy = -progress * mountainHeight;
@@ -3285,10 +3363,10 @@ export function generateMountain(route: RouteConfig): MountainWorld {
       const sx = b.left + 26 + rng() * Math.max(40, b.right - b.left - 52);
       const dCore = minDistToList(sx, sy, coreHolds);
       if (
-        dCore < 56 ||
+        dCore < 58 ||
         nearKeyhole(sx, sy) ||
         bridgesDecoyTip(sx, sy) ||
-        !canPlaceHold(sx, sy, 29)
+        !canPlaceHold(sx, sy, 42)
       ) {
         continue;
       }
@@ -3375,7 +3453,7 @@ export function generateMountain(route: RouteConfig): MountainWorld {
       const flankY = anchor.y - 8 + (rng() - 0.5) * 14;
 
       // Ensure there is a reachable flank hold right beneath the cache so detours are 100% fair
-      if (canPlaceHold(flankX, flankY + 6, 22)) {
+      if (canPlaceHold(flankX, flankY + 6, 36)) {
         pushHold(
           flankX,
           flankY + 6,

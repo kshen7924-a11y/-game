@@ -63,6 +63,8 @@ import {
 import { AssetRegistry } from './visual/AssetRegistry';
 import { preloadCharacterArtPack } from './visual/characterArtAssets';
 import { resetWeatherTransition } from './visual/weatherTransitions';
+import { computeCameraFramingProfile } from './game/engine/cameraFraming';
+import { resolveLimbDragSnap, resolveTouchReleaseHold } from './game/engine/touchAutoSnap';
 import {
   applySummitClimberChoreography,
   captureSummitPoseSnapshot,
@@ -1399,9 +1401,10 @@ export default function App() {
       tutorialRef.current = tutState;
       setTutorial(tutState);
 
-      const baseZoom = Math.min(1.04, Math.max(0.7, window.innerWidth / 440));
+      const framing = computeCameraFramingProfile(window.innerWidth, window.innerHeight);
+      const baseZoom = framing.zoom;
       if (enterRoadbookDirectly) {
-        const baseCamY = freshClimber.torsoPos.y - 42;
+        const baseCamY = freshClimber.torsoPos.y - framing.baseCamLeadY;
         const minPeek = -(freshWorld.mountainHeight + freshClimber.torsoPos.y + 40);
         const targetPeek =
           typeof options?.openRoadbookAtY === 'number'
@@ -1505,10 +1508,10 @@ export default function App() {
     }
 
     // Snap camera target onto climber idle stance cleanly
-    const responsiveZoom = Math.min(1.04, Math.max(0.7, window.innerWidth / 440));
+    const framing = computeCameraFramingProfile(window.innerWidth, window.innerHeight);
     cameraRef.current.targetX = 0;
-    cameraRef.current.targetY = -84;
-    cameraRef.current.targetZoom = responsiveZoom;
+    cameraRef.current.targetY = climberRef.current.torsoPos.y - framing.baseCamLeadY;
+    cameraRef.current.targetZoom = framing.zoom;
 
     showBanner(
       pendingRoadbook
@@ -1945,7 +1948,8 @@ export default function App() {
       review.fallPos?.y ??
       (review.trail.length > 0 ? review.trail[review.trail.length - 1].y : null);
     if (focusY === null) return;
-    const climberBaseCamY = climberRef.current.torsoPos.y - 42;
+    const framing = computeCameraFramingProfile(window.innerWidth, window.innerHeight);
+    const climberBaseCamY = climberRef.current.torsoPos.y - framing.baseCamLeadY;
     peekOffsetYRef.current = clampPeekOffset(focusY - climberBaseCamY);
     if (!showAttemptReviewRef.current) {
       showAttemptReviewRef.current = true;
@@ -1989,7 +1993,8 @@ export default function App() {
       if (phaseRef.current !== 'PLAYING' || !isReadingRouteRef.current) return;
       const midM = (bin.startM + bin.endM) * 0.5;
       const targetWorldY = -midM * PIXELS_PER_METER;
-      const climberBaseCamY = climberRef.current.torsoPos.y - 42;
+      const framing = computeCameraFramingProfile(window.innerWidth, window.innerHeight);
+      const climberBaseCamY = climberRef.current.torsoPos.y - framing.baseCamLeadY;
       peekOffsetYRef.current = clampPeekOffset(targetWorldY - climberBaseCamY);
       soundEngine.playLimbTick();
       showBanner(`预览 ${bin.startM}-${bin.endM}m · ${bin.challengeTag}`, 1600);
@@ -2328,6 +2333,14 @@ export default function App() {
       }
       return next;
     });
+  }, []);
+
+  const isMobileTouchInput = useCallback((pointerType: string) => {
+    if (pointerType === 'touch' || pointerType === 'pen') return true;
+    const rect = canvasRectRef.current;
+    const w = rect?.width || window.innerWidth || 390;
+    const h = rect?.height || window.innerHeight || 844;
+    return computeCameraFramingProfile(w, h).isPortraitMobile;
   }, []);
 
   const getMobileDpiHitMetrics = useCallback(
@@ -3015,11 +3028,10 @@ export default function App() {
         return;
       }
 
-      const isTouch = e.pointerType === 'touch';
-      // Refresh cached canvas rect once on pointerdown so dynamic mobile URL bars stay accurate,
-      // while high-refresh-rate pointermove runs with zero synchronous layout reflows.
       refreshCanvasRect();
-      const contactSizeCssPx = isTouch ? Math.max(e.width || 0, e.height || 0) : 0;
+      const isTouch = isMobileTouchInput(e.pointerType);
+      const contactSizeCssPx =
+        e.pointerType === 'touch' ? Math.max(e.width || 0, e.height || 0) : 0;
       const hitMetrics = getMobileDpiHitMetrics(isTouch, contactSizeCssPx);
       const worldPos = screenToWorld(e.clientX, e.clientY);
 
@@ -3038,6 +3050,7 @@ export default function App() {
           originHoldId: limb.holdId,
           startWorldPos: worldPos,
           targetPos: { x: limb.pos.x, y: limb.pos.y },
+          rawFingerWorldPos: worldPos,
           aimWorldPos: worldPos,
           snappedHold: null,
           canGrab: false,
@@ -3218,7 +3231,7 @@ export default function App() {
   const handlePointerMove = useCallback(
     (e: React.PointerEvent<HTMLCanvasElement>) => {
       const climber = climberRef.current;
-      const isTouch = e.pointerType === 'touch';
+      const isTouch = isMobileTouchInput(e.pointerType);
 
       // Strict interception gate while falling or mid-dyno:
       // 1) Purge all active drag / charge / contact preview states so pointer moves cannot touch limbs
@@ -3395,6 +3408,7 @@ export default function App() {
           originHoldId: chosenState.holdId,
           startWorldPos: pendingDisambig.startWorldPos,
           targetPos: { x: chosenState.pos.x, y: chosenState.pos.y },
+          rawFingerWorldPos: curWorldPos,
           aimWorldPos: curWorldPos,
           snappedHold: null,
           canGrab: false,
@@ -3459,38 +3473,54 @@ export default function App() {
           }
         }
 
-        // Progressive upward aim offset on touch screens prevents user's thumb from hiding target hold
+        // Smoothstep fingertip-upward lift on mobile touch prevents thumb pad from occluding target holds
+        const useTouchAssist = Boolean(drag.isTouch || isTouch);
+        drag.isTouch = useTouchAssist;
         const zoom = cameraRef.current.zoom || 0.85;
-        const liftRatio = isTouch ? Math.min(1, Math.max(0, (movedDist - 6) / 26)) : 0;
+        drag.rawFingerWorldPos = rawWorldPos;
+        const liftT = useTouchAssist ? Math.min(1, Math.max(0, (movedDist - 3) / 16)) : 0;
+        const liftRatio = liftT * liftT * (3 - 2 * liftT);
+        const desiredLiftCssPx = liftRatio * 76;
+        const rectTop = canvasRectRef.current?.top ?? 0;
+        const localPointerY = clientY - rectTop;
+        const safeTopCssY = Math.min(localPointerY, 76);
+        const effectiveLiftCssPx = useTouchAssist
+          ? Math.max(0, Math.min(desiredLiftCssPx, localPointerY - safeTopCssY))
+          : 0;
         const aimWorldPos: Vec2 = {
           x: rawWorldPos.x,
-          y: rawWorldPos.y - liftRatio * (32 / zoom),
+          y: rawWorldPos.y - effectiveLiftCssPx / zoom,
         };
         drag.aimWorldPos = aimWorldPos;
 
         const { clampedPos, aimPos } = clampLimbTarget(climber, drag.limbId, aimWorldPos);
         drag.targetPos = aimPos;
 
-        // Search nearby hold for snap adsorption (DPI-compensated on touch screens)
+        // Smart mobile auto-snap: overshoot-tolerant magnetic basin + directional intent corridor + sticky hysteresis
         const prevSnapId = drag.snappedHold?.id ?? null;
         const snapRadius = hitMetrics.holdSnapRadius;
-        let closestHold: Hold | null = null;
-        let bestD = snapRadius;
-        for (const h of worldRef.current.holds) {
-          if (h.broken) continue;
-          // Once moved out under 2-point protection, don't magnetically fight to stick back to origin hold
-          if (drag.hasMovedOut && limb.holdId === h.id) continue;
-          const d = Math.hypot(h.x - aimWorldPos.x, h.y - aimWorldPos.y);
-          if (d < bestD) {
-            bestD = d;
-            closestHold = h;
-          }
-        }
+        const snapRes = resolveLimbDragSnap({
+          climber,
+          holds: worldRef.current.holds,
+          holdsMap: holdsMapRef.current,
+          limbId: drag.limbId,
+          startWorldPos: drag.startWorldPos,
+          aimWorldPos,
+          clampedPos,
+          originHoldId: drag.originHoldId,
+          hasMovedOut: drag.hasMovedOut,
+          isTouch: useTouchAssist,
+          snapRadius,
+          prevSnapId,
+          isValidHandDynoTarget,
+        });
+        const closestHold = snapRes.hold;
+        const closestEval = snapRes.evalRes;
 
-        if (closestHold) {
+        if (closestHold && closestEval) {
           const showHints = hasHoldHintsEnabled(worldRef.current.route);
-          const evalRes = evaluateHoldGrab(climber, drag.limbId, closestHold);
-          if (showHints && evalRes.ok && prevSnapId !== closestHold.id) {
+          const evalRes = closestEval;
+          if (prevSnapId !== closestHold.id && (showHints ? evalRes.ok : useTouchAssist)) {
             soundEngine.playLimbTick();
             triggerHapticPreset('tick');
           }
@@ -3498,22 +3528,29 @@ export default function App() {
           drag.canGrab = evalRes.ok;
           drag.estimatedLoad = evalRes.estimatedLoad;
           drag.failReason = evalRes.reason;
+          if (evalRes.ok) {
+            drag.lastValidSnapHold = closestHold;
+            drag.lastValidSnapAtMs = performance.now();
+          }
 
-          const dynoEligibleDrag =
-            drag.hasMovedOut &&
-            isValidHandDynoTarget(climber, holdsMapRef.current, drag.limbId, closestHold);
+          const dynoEligibleDrag = snapRes.dynoEligible;
 
           setActiveDragReason(
             !showHints || evalRes.ok || dynoEligibleDrag ? null : evalRes.reason
           );
 
           if (evalRes.ok) {
-            // Smooth magnetic snap toward hold while remaining clamped to anatomical bone length
+            // Smooth magnetic glide toward the locked hold while respecting anatomical bone length
+            const magnetW = useTouchAssist ? 0.9 : 0.75;
             const magnetized = clampLimbTarget(climber, drag.limbId, {
-              x: clampedPos.x * 0.25 + closestHold.x * 0.75,
-              y: clampedPos.y * 0.25 + closestHold.y * 0.75,
+              x: clampedPos.x * (1 - magnetW) + closestHold.x * magnetW,
+              y: clampedPos.y * (1 - magnetW) + closestHold.y * magnetW,
             });
-            limb.pos = magnetized.clampedPos;
+            const smoothAlpha = useTouchAssist ? 0.62 : 0.78;
+            limb.pos = {
+              x: limb.pos.x + (magnetized.clampedPos.x - limb.pos.x) * smoothAlpha,
+              y: limb.pos.y + (magnetized.clampedPos.y - limb.pos.y) * smoothAlpha,
+            };
             dynoChargeRef.current = null;
           } else {
             limb.pos = clampedPos;
@@ -3582,14 +3619,16 @@ export default function App() {
         if (isDraggingPeekRef.current || Math.hypot(dx, dy) > 14) {
           isDraggingPeekRef.current = true;
           dynoChargeRef.current = null;
-          const zoom = cameraRef.current.zoom || 0.85;
-          const minPeek = isReadingRouteRef.current
-            ? -(worldRef.current.mountainHeight + climberRef.current.torsoPos.y + 40)
-            : -320;
-          peekOffsetYRef.current = Math.max(
-            minPeek,
-            Math.min(120, peekOffsetYRef.current - dy / zoom)
-          );
+          // Camera panning by dragging the wall is strictly restricted to Roadbook route-reading mode.
+          // During active climbing, the camera stays locked onto the climber to prevent mobile mis-touches.
+          if (isReadingRouteRef.current) {
+            const zoom = cameraRef.current.zoom || 0.85;
+            const minPeek = -(worldRef.current.mountainHeight + climberRef.current.torsoPos.y + 40);
+            peekOffsetYRef.current = Math.max(
+              minPeek,
+              Math.min(120, peekOffsetYRef.current - dy / zoom)
+            );
+          }
           pointerDownPosRef.current = { x: clientX, y: clientY };
           return;
         }
@@ -3727,8 +3766,18 @@ export default function App() {
 
         lastLimbTapRef.current = null;
         const releasedLimb = climber.limbs[drag.limbId];
-        if (drag.snappedHold) {
-          const grabbed = attemptGrabHold(drag.limbId, drag.snappedHold);
+        const releaseSnapRadius = getMobileDpiHitMetrics(Boolean(drag.isTouch)).holdSnapRadius;
+        const resolvedReleaseHold = resolveTouchReleaseHold({
+          drag,
+          climber,
+          holds: worldRef.current.holds,
+          holdsMap: holdsMapRef.current,
+          nowMs: performance.now(),
+          snapRadius: releaseSnapRadius,
+          isValidHandDynoTarget,
+        });
+        if (resolvedReleaseHold) {
+          const grabbed = attemptGrabHold(drag.limbId, resolvedReleaseHold);
           // If grab failed while 2-point protection kept originHoldId, restore visual pos cleanly onto origin hold
           if (!grabbed && releasedLimb.holdId) {
             const keptHold = holdsMapRef.current.get(releasedLimb.holdId);
@@ -3788,7 +3837,7 @@ export default function App() {
         return;
       }
 
-      const isTouch = e.pointerType === 'touch';
+      const isTouch = isMobileTouchInput(e.pointerType);
       const worldPos = screenToWorld(e.clientX, e.clientY);
       const info = findHoldHover(e.clientX, e.clientY, isTouch);
 
@@ -4346,7 +4395,8 @@ export default function App() {
           // 3-second "岩间静谧" pre-climb intro: hold cliff establishing view, then pan cleanly to climber
           const intro = introCutsceneRef.current;
           intro.elapsedSec += dt;
-          const responsiveZoom = Math.min(1.04, Math.max(0.68, width / 440));
+          const framing = computeCameraFramingProfile(width, height);
+          const endCamY = climber.torsoPos.y - framing.baseCamLeadY;
           const panStart = 0.85;
           const panRaw = Math.max(
             0,
@@ -4354,9 +4404,9 @@ export default function App() {
           );
           const panU = panRaw * panRaw * panRaw * (panRaw * (panRaw * 6 - 15) + 10);
           cam.targetX = 0;
-          cam.targetY = intro.startCamY + (-84 - intro.startCamY) * panU;
+          cam.targetY = intro.startCamY + (endCamY - intro.startCamY) * panU;
           cam.targetZoom =
-            intro.startZoom + (responsiveZoom - intro.startZoom) * panU;
+            intro.startZoom + (framing.zoom - intro.startZoom) * panU;
 
           if (intro.elapsedSec >= INTRO_DURATION_SEC) {
             completeIntroCutscene();
@@ -5333,22 +5383,38 @@ export default function App() {
             : 0;
         }
 
+        // Smooth per-frame magnetic limb settle while holding a snapped mobile drag
+        const liveDrag = activeLimbDragRef.current;
+        if (
+          liveDrag &&
+          liveDrag.isTouch &&
+          liveDrag.canGrab &&
+          liveDrag.snappedHold &&
+          !liveDrag.snappedHold.broken &&
+          !climber.isFalling &&
+          !climber.dynoFlight
+        ) {
+          const dragLimb = climber.limbs[liveDrag.limbId];
+          const snappedGoal = clampLimbTarget(climber, liveDrag.limbId, {
+            x: liveDrag.snappedHold.x,
+            y: liveDrag.snappedHold.y,
+          }).clampedPos;
+          const settleAlpha = Math.min(1, dt * 20);
+          dragLimb.pos = {
+            x: dragLimb.pos.x + (snappedGoal.x - dragLimb.pos.x) * settleAlpha,
+            y: dragLimb.pos.y + (snappedGoal.y - dragLimb.pos.y) * settleAlpha,
+          };
+        }
+
         if (!introCutsceneRef.current.active) {
-          const responsiveZoom = Math.min(1.04, Math.max(0.68, width / 440));
-          // Keep identical camera zoom in Route-Reading mode so original-position holds never jump
-          const readZoomMult = 1;
-          const activeDrag = activeLimbDragRef.current;
-          const dragLeadX =
-            activeDrag?.hasMovedOut && activeDrag.aimWorldPos
-              ? Math.max(-20, Math.min(20, (activeDrag.aimWorldPos.x - climber.torsoPos.x) * 0.16))
-              : 0;
-          const dragLeadY =
-            activeDrag?.hasMovedOut && activeDrag.aimWorldPos
-              ? Math.max(-28, Math.min(18, (activeDrag.aimWorldPos.y - climber.torsoPos.y) * 0.2))
-              : 0;
-          cam.targetX = climber.torsoPos.x * 0.72 + dragLeadX;
-          cam.targetY = climber.torsoPos.y - 42 + peekOffsetYRef.current + dragLeadY;
-          cam.targetZoom = responsiveZoom * readZoomMult;
+          const framing = computeCameraFramingProfile(width, height);
+          if (!isReadingRouteRef.current) {
+            peekOffsetYRef.current = 0;
+          }
+          const activePeekY = isReadingRouteRef.current ? peekOffsetYRef.current : 0;
+          cam.targetX = climber.torsoPos.x * 0.72;
+          cam.targetY = climber.torsoPos.y - framing.baseCamLeadY + activePeekY;
+          cam.targetZoom = framing.zoom;
         }
       } else if (curPhase === 'SUMMIT') {
         summitProgressRef.current = Math.min(1, summitProgressRef.current + dt * 0.125);

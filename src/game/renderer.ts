@@ -2617,6 +2617,25 @@ export function renderGameFrame(params: RenderParams) {
     ctx.save();
     const snap = activeLimbDrag.snappedHold;
 
+    const rawFingerPos = activeLimbDrag.rawFingerWorldPos;
+    const liftWorldDist =
+      activeLimbDrag.aimWorldPos && rawFingerPos
+        ? Math.hypot(
+            activeLimbDrag.aimWorldPos.x - rawFingerPos.x,
+            activeLimbDrag.aimWorldPos.y - rawFingerPos.y
+          )
+        : 0;
+    const isTouchAiming = Boolean(
+      activeLimbDrag.isTouch &&
+        activeLimbDrag.aimWorldPos &&
+        (activeLimbDrag.hasMovedOut || liftWorldDist > 5)
+    );
+    const lockAccent = showHoldHints
+      ? activeLimbDrag.canGrab
+        ? '#34D399'
+        : '#EF4444'
+      : '#F59E0B';
+
     if (showHoldHints) {
       // Subtle anatomical reach envelope around root (Beginner/Intro tiers only)
       ctx.strokeStyle = 'rgba(248, 250, 252, 0.24)';
@@ -2645,36 +2664,189 @@ export function renderGameFrame(params: RenderParams) {
       ctx.setLineDash([]);
     }
 
-    if (activeLimbDrag.isTouch && activeLimbDrag.aimWorldPos && activeLimbDrag.hasMovedOut) {
-      ctx.strokeStyle = showHoldHints
-        ? snap
-          ? activeLimbDrag.canGrab
-            ? 'rgba(52, 211, 153, 0.85)'
-            : 'rgba(239, 68, 68, 0.85)'
-          : 'rgba(251, 191, 36, 0.85)'
-        : 'rgba(244, 241, 234, 0.65)';
-      ctx.lineWidth = 1.6;
+    if (isTouchAiming && activeLimbDrag.aimWorldPos) {
+      const aimPos = activeLimbDrag.aimWorldPos;
+      const rawFinger = activeLimbDrag.rawFingerWorldPos;
+      const aimColor = snap
+        ? lockAccent
+        : showHoldHints
+          ? 'rgba(251, 191, 36, 0.95)'
+          : 'rgba(248, 250, 252, 0.9)';
+      const dashFlowOffset = -timeSec * 26;
+
+      // Layer 1 & 2: Translucent finger-contact anchor ring + animated dashed sightline up to lifted aim reticle
+      if (rawFinger && liftWorldDist > 5) {
+        // Subtle finger contact anchor beneath thumb pad
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.3)';
+        ctx.strokeStyle = 'rgba(248, 250, 252, 0.48)';
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.arc(rawFinger.x, rawFinger.y, 11, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = 'rgba(248, 250, 252, 0.72)';
+        ctx.beginPath();
+        ctx.arc(rawFinger.x, rawFinger.y, 2.3, 0, Math.PI * 2);
+        ctx.fill();
+
+        const ang = Math.atan2(aimPos.y - rawFinger.y, aimPos.x - rawFinger.x);
+        const startX = rawFinger.x + Math.cos(ang) * 11;
+        const startY = rawFinger.y + Math.sin(ang) * 11;
+        const endX = aimPos.x - Math.cos(ang) * 8;
+        const endY = aimPos.y - Math.sin(ang) * 8;
+
+        // Dark ink casing behind dashed sightline for outdoor rock contrast
+        ctx.strokeStyle = 'rgba(15, 23, 42, 0.62)';
+        ctx.lineWidth = 3.4;
+        ctx.setLineDash([5, 4]);
+        ctx.lineDashOffset = dashFlowOffset;
+        ctx.beginPath();
+        ctx.moveTo(startX, startY);
+        ctx.lineTo(endX, endY);
+        ctx.stroke();
+
+        // Crisp high-contrast animated dashed sightline
+        ctx.strokeStyle = aimColor;
+        ctx.lineWidth = 1.9;
+        ctx.setLineDash([5, 4]);
+        ctx.lineDashOffset = dashFlowOffset;
+        ctx.beginPath();
+        ctx.moveTo(startX, startY);
+        ctx.lineTo(endX, endY);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.lineDashOffset = 0;
+      }
+
+      // Magnetic tether guide beam from lifted aim reticle directly to locked hold
+      if (snap && Math.hypot(snap.x - aimPos.x, snap.y - aimPos.y) > 6) {
+        ctx.strokeStyle = 'rgba(15, 23, 42, 0.58)';
+        ctx.lineWidth = 3.6;
+        ctx.beginPath();
+        ctx.moveTo(aimPos.x, aimPos.y);
+        ctx.lineTo(snap.x, snap.y);
+        ctx.stroke();
+
+        ctx.strokeStyle = lockAccent;
+        ctx.lineWidth = 2.0;
+        ctx.beginPath();
+        ctx.moveTo(aimPos.x, aimPos.y);
+        ctx.lineTo(snap.x, snap.y);
+        ctx.stroke();
+      }
+
+      // Lifted aim crosshair reticle (clear of fingertip occlusion)
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.72)';
+      ctx.lineWidth = 3.4;
       ctx.beginPath();
-      ctx.arc(activeLimbDrag.aimWorldPos.x, activeLimbDrag.aimWorldPos.y, 7.5, 0, Math.PI * 2);
+      ctx.arc(aimPos.x, aimPos.y, 7.8, 0, Math.PI * 2);
       ctx.stroke();
+
+      ctx.strokeStyle = aimColor;
+      ctx.lineWidth = 1.9;
+      ctx.beginPath();
+      ctx.arc(aimPos.x, aimPos.y, 7.8, 0, Math.PI * 2);
+      ctx.stroke();
+
       ctx.fillStyle = '#F8FAFC';
       ctx.beginPath();
-      ctx.arc(activeLimbDrag.aimWorldPos.x, activeLimbDrag.aimWorldPos.y, 2, 0, Math.PI * 2);
+      ctx.arc(aimPos.x, aimPos.y, 2.3, 0, Math.PI * 2);
       ctx.fill();
     }
 
-    if (showHoldHints && snap) {
-      // Adsorption ring on snapped hold (Beginner/Intro tiers only)
-      const pulse = 1 + Math.sin(timeSec * 8) * 0.08;
-      const ringR = (snap.radius + 8) * pulse;
-      ctx.strokeStyle = activeLimbDrag.canGrab ? '#34D399' : '#EF4444';
-      ctx.lineWidth = 2.8;
-      ctx.beginPath();
-      ctx.arc(snap.x, snap.y, ringR, 0, Math.PI * 2);
-      ctx.stroke();
+    if (snap && (showHoldHints || isTouchAiming)) {
+      const pulse = 1 + Math.sin(timeSec * 8.5) * 0.065;
+      const ringR = (snap.radius + (isTouchAiming ? 10 : 8)) * pulse;
 
-      // Predicted load intensity arc when hold can be grabbed
-      if (activeLimbDrag.canGrab && activeLimbDrag.estimatedLoad !== undefined) {
+      if (isTouchAiming) {
+        // High-contrast Cairn Ligne Claire corner-bracket magnetic lock reticle + luminous lock halo
+        const boxHalf = ringR + 2.5;
+        const armLen = Math.max(6.5, Math.min(11, boxHalf * 0.44));
+
+        // Soft inner highlight fill + crisp inner ring
+        ctx.fillStyle = showHoldHints
+          ? activeLimbDrag.canGrab
+            ? 'rgba(52, 211, 153, 0.22)'
+            : 'rgba(239, 68, 68, 0.22)'
+          : 'rgba(245, 158, 11, 0.22)';
+        ctx.beginPath();
+        ctx.arc(snap.x, snap.y, snap.radius + 6.5, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.strokeStyle = lockAccent;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(snap.x, snap.y, snap.radius + 5.5, 0, Math.PI * 2);
+        ctx.stroke();
+
+        const drawCornerBrackets = (strokeColor: string, lw: number) => {
+          ctx.strokeStyle = strokeColor;
+          ctx.lineWidth = lw;
+          ctx.lineCap = 'square';
+          ctx.beginPath();
+          // Top-left
+          ctx.moveTo(snap.x - boxHalf, snap.y - boxHalf + armLen);
+          ctx.lineTo(snap.x - boxHalf, snap.y - boxHalf);
+          ctx.lineTo(snap.x - boxHalf + armLen, snap.y - boxHalf);
+          // Top-right
+          ctx.moveTo(snap.x + boxHalf - armLen, snap.y - boxHalf);
+          ctx.lineTo(snap.x + boxHalf, snap.y - boxHalf);
+          ctx.lineTo(snap.x + boxHalf, snap.y - boxHalf + armLen);
+          // Bottom-right
+          ctx.moveTo(snap.x + boxHalf, snap.y + boxHalf - armLen);
+          ctx.lineTo(snap.x + boxHalf, snap.y + boxHalf);
+          ctx.lineTo(snap.x + boxHalf - armLen, snap.y + boxHalf);
+          // Bottom-left
+          ctx.moveTo(snap.x - boxHalf + armLen, snap.y + boxHalf);
+          ctx.lineTo(snap.x - boxHalf, snap.y + boxHalf);
+          ctx.lineTo(snap.x - boxHalf, snap.y + boxHalf - armLen);
+          ctx.stroke();
+        };
+
+        // Ink outline + crisp foreground brackets
+        drawCornerBrackets('rgba(15, 23, 42, 0.82)', 4.4);
+        drawCornerBrackets(lockAccent, 2.4);
+
+        // Non-hue reachability badge on beginner/intro tiers
+        if (showHoldHints) {
+          const bx = snap.x + boxHalf + 2;
+          const by = snap.y - boxHalf - 2;
+          ctx.fillStyle = '#0F172A';
+          ctx.strokeStyle = lockAccent;
+          ctx.lineWidth = 1.6;
+          ctx.beginPath();
+          ctx.arc(bx, by, 6.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.strokeStyle = lockAccent;
+          ctx.lineWidth = 1.8;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          if (activeLimbDrag.canGrab) {
+            ctx.moveTo(bx - 2.6, by + 0.2);
+            ctx.lineTo(bx - 0.6, by + 2.2);
+            ctx.lineTo(bx + 2.8, by - 2.2);
+          } else {
+            ctx.moveTo(bx - 2.2, by - 2.2);
+            ctx.lineTo(bx + 2.2, by + 2.2);
+            ctx.moveTo(bx + 2.2, by - 2.2);
+            ctx.lineTo(bx - 2.2, by + 2.2);
+          }
+          ctx.stroke();
+        }
+      } else {
+        // Desktop hover/drag adsorption ring (unchanged)
+        ctx.strokeStyle = activeLimbDrag.canGrab ? '#34D399' : '#EF4444';
+        ctx.lineWidth = 2.8;
+        ctx.beginPath();
+        ctx.arc(snap.x, snap.y, ringR, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+
+      // Predicted load intensity arc when hold can be grabbed (Beginner/Intro tiers only)
+      if (showHoldHints && activeLimbDrag.canGrab && activeLimbDrag.estimatedLoad !== undefined) {
         const loadRatio = Math.max(0.12, Math.min(1, activeLimbDrag.estimatedLoad / 1.35));
         const loadColor =
           loadRatio < 0.55 ? '#10B981' : loadRatio < 0.8 ? '#F59E0B' : '#F97316';
@@ -2685,7 +2857,7 @@ export function renderGameFrame(params: RenderParams) {
         ctx.arc(
           snap.x,
           snap.y,
-          ringR + 4.5,
+          ringR + (isTouchAiming ? 6 : 4.5),
           -Math.PI / 2,
           -Math.PI / 2 + Math.PI * 2 * loadRatio
         );
@@ -2693,19 +2865,21 @@ export function renderGameFrame(params: RenderParams) {
       }
     } else if (!snap && activeLimbDrag.hasMovedOut && activeLimbDrag.originHoldId !== null) {
       // Release cue in open air (only when detaching a previously anchored limb)
-      const badgeY = activeLimbDrag.isTouch ? dragLimb.pos.y - 30 : dragLimb.pos.y - 22;
+      const badgeAnchor =
+        isTouchAiming && activeLimbDrag.aimWorldPos ? activeLimbDrag.aimWorldPos : dragLimb.pos;
+      const badgeY = isTouchAiming ? badgeAnchor.y - 22 : dragLimb.pos.y - 22;
       ctx.fillStyle = 'rgba(20, 24, 32, 0.85)';
       ctx.strokeStyle = 'rgba(248, 250, 252, 0.45)';
       ctx.lineWidth = 1.2;
       ctx.beginPath();
-      ctx.roundRect(dragLimb.pos.x - 24, badgeY - 8, 48, 16, 4);
+      ctx.roundRect(badgeAnchor.x - 24, badgeY - 8, 48, 16, 4);
       ctx.fill();
       ctx.stroke();
       ctx.fillStyle = '#F8FAFC';
       ctx.font = '600 9px "Plus Jakarta Sans", sans-serif';
       ctx.textAlign = 'center';
       ctx.textBaseline = 'middle';
-      ctx.fillText('松手释放', dragLimb.pos.x, badgeY);
+      ctx.fillText('松手释放', badgeAnchor.x, badgeY);
     }
     ctx.restore();
   }

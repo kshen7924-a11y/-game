@@ -3,6 +3,7 @@ import {
   createPlatformOffscreenCanvas,
   getImageLikeHeight,
   getImageLikeWidth,
+  isWeChatMiniGame,
 } from '../platform/runtime';
 import { VisualAtmosphereGrade } from './artPackAssets';
 import { ROUTE_SUMMIT_IMAGES } from './summitEndingImages';
@@ -652,17 +653,26 @@ export function buildRouteThemedWallTile(
   // 1. Draw base high-detail painted rock grain
   ctx.drawImage(baseSeamlessTile, 0, 0);
 
-  // 2. Harmonize stone hue to the route's mineral palette (color + soft multiply wash)
+  // 2. Harmonize stone hue to the route's mineral palette
+  // WeChat native Canvas 2D (iOS/Android/HarmonyOS) does not reliably support 'color'/'multiply'
+  // blend modes and may fall back to opaque source-over, obscuring rock textures; use gentle source-over there.
   ctx.save();
-  ctx.globalCompositeOperation = 'color';
-  ctx.globalAlpha = Math.min(0.82, theme.wallTintAlpha + 0.24);
-  ctx.fillStyle = theme.wallTintColor;
-  ctx.fillRect(0, 0, w, h);
+  if (isWeChatMiniGame()) {
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.globalAlpha = Math.min(0.24, theme.wallTintAlpha * 0.62);
+    ctx.fillStyle = theme.wallTintColor;
+    ctx.fillRect(0, 0, w, h);
+  } else {
+    ctx.globalCompositeOperation = 'color';
+    ctx.globalAlpha = Math.min(0.82, theme.wallTintAlpha + 0.24);
+    ctx.fillStyle = theme.wallTintColor;
+    ctx.fillRect(0, 0, w, h);
 
-  ctx.globalCompositeOperation = 'multiply';
-  ctx.globalAlpha = theme.wallTintAlpha * 0.58;
-  ctx.fillStyle = theme.wallTintColor;
-  ctx.fillRect(0, 0, w, h);
+    ctx.globalCompositeOperation = 'multiply';
+    ctx.globalAlpha = theme.wallTintAlpha * 0.58;
+    ctx.fillStyle = theme.wallTintColor;
+    ctx.fillRect(0, 0, w, h);
+  }
   ctx.restore();
 
   // 3. Paint route-specific iconic geological macro-structures (tiled vertically cleanly!)
