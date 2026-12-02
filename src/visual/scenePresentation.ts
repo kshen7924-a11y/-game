@@ -1,6 +1,6 @@
 import { CameraState, GamePhase } from '../game/types';
 import { MountainWorld } from '../game/mountain';
-import { getImageLikeHeight, getImageLikeWidth } from '../platform/runtime';
+import { getImageLikeHeight, getImageLikeWidth, isWeChatMiniGame } from '../platform/runtime';
 import { DecodedArtPack } from './artPackAssets';
 import { RouteArtTheme } from './routeArtThemes';
 import { DecodedVfxPack, drawVfxSprite } from './vfxArtAssets';
@@ -895,7 +895,7 @@ export function drawSummitWideEndingOverlay(
       const gy = clampedY + drawH * wideFocalY;
       const glimmerR = Math.max(18, 44 * (rawOpticalScale / pullRatio));
       ctx.save();
-      ctx.globalCompositeOperation = 'screen';
+      ctx.globalCompositeOperation = isWeChatMiniGame() ? 'source-over' : 'screen';
       const gGrad = ctx.createRadialGradient(gx, gy, 2, gx, gy, glimmerR);
       gGrad.addColorStop(0, `rgba(255, 248, 220, ${(peakGlimmerAlpha * 0.72).toFixed(3)})`);
       gGrad.addColorStop(0.45, `rgba(254, 232, 178, ${(peakGlimmerAlpha * 0.26).toFixed(3)})`);
@@ -916,12 +916,12 @@ export function drawSummitWideEndingOverlay(
 
       // Soft warm / moonlit atmospheric sky bloom
       ctx.save();
-      ctx.globalCompositeOperation = 'screen';
+      ctx.globalCompositeOperation = isWeChatMiniGame() ? 'source-over' : 'screen';
       const bloomR = Math.max(width, height) * 0.52;
       const bloomGrad = ctx.createRadialGradient(originX, originY, 10, originX, originY, bloomR);
       bloomGrad.addColorStop(0, theme.bloomColor);
       bloomGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-      ctx.globalAlpha = fxAlpha * (0.72 + 0.22 * Math.sin(timeSec * 0.6));
+      ctx.globalAlpha = fxAlpha * (isWeChatMiniGame() ? 0.48 : 0.72 + 0.22 * Math.sin(timeSec * 0.6));
       ctx.fillStyle = bloomGrad;
       ctx.fillRect(0, 0, width, height);
 

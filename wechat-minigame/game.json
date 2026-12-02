@@ -17,8 +17,28 @@
       "root": "subpackages/artpack_ice/"
     },
     {
+      "name": "artpack_ridge_slate",
+      "root": "subpackages/artpack_ridge_slate/"
+    },
+    {
       "name": "artpack_summits",
       "root": "subpackages/artpack_summits/"
+    },
+    {
+      "name": "artpack_character",
+      "root": "subpackages/artpack_character/"
+    },
+    {
+      "name": "artpack_badges_ui",
+      "root": "subpackages/artpack_badges_ui/"
+    },
+    {
+      "name": "artpack_props_vfx",
+      "root": "subpackages/artpack_props_vfx/"
+    },
+    {
+      "name": "artpack_route_overrides",
+      "root": "subpackages/artpack_route_overrides/"
     }
   ]
 }

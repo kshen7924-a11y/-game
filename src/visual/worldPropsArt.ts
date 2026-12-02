@@ -49,6 +49,7 @@ export interface DecodedWorldPropsPack {
   definition: WorldPropsPackDefinition;
   imgs: Partial<Record<WorldPropSlot, HTMLImageElement | null>>;
   readyCount: number;
+  settledCount: number;
   totalConfigured: number;
 }
 
@@ -115,8 +116,30 @@ function resolveMergedWorldPropsDefinition(packId: string): WorldPropsPackDefini
   };
 }
 
-function loadPropImage(url: string, onReady: (img: HTMLImageElement) => void): void {
-  loadPlatformImage(url, onReady);
+const worldPropsDecodeListeners = new Set<() => void>();
+
+export function subscribeWorldPropsDecodeProgress(listener: () => void): () => void {
+  worldPropsDecodeListeners.add(listener);
+  return () => {
+    worldPropsDecodeListeners.delete(listener);
+  };
+}
+
+function loadPropImage(
+  url: string,
+  onReady: (img: HTMLImageElement) => void,
+  onSettled?: () => void
+): void {
+  loadPlatformImage(url, onReady, () => {
+    onSettled?.();
+    worldPropsDecodeListeners.forEach((fn) => {
+      try {
+        fn();
+      } catch {
+        // Ignore
+      }
+    });
+  });
 }
 
 export function registerWorldPropsPack(
@@ -164,6 +187,7 @@ export function getDecodedWorldPropsPack(
       definition: resolveMergedWorldPropsDefinition(resolvedId),
       imgs: {},
       readyCount: 0,
+      settledCount: 0,
       totalConfigured: 0,
     };
     decodedCache.set(resolvedId, pack);
@@ -177,10 +201,16 @@ export function getDecodedWorldPropsPack(
         if (!spec?.url) return;
         target.totalConfigured += 1;
         target.imgs[slot] = null;
-        loadPropImage(spec.url, (img) => {
-          target.imgs[slot] = img;
-          target.readyCount += 1;
-        });
+        loadPropImage(
+          spec.url,
+          (img) => {
+            target.imgs[slot] = img;
+            target.readyCount += 1;
+          },
+          () => {
+            target.settledCount += 1;
+          }
+        );
       }
     );
   }

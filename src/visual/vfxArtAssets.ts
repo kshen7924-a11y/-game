@@ -13,7 +13,12 @@
 
 import type { VfxSpriteKey } from './artTypes';
 import type { RouteId } from '../game/types';
-import { getImageLikeHeight, getImageLikeWidth, loadPlatformImage } from '../platform/runtime';
+import {
+  getImageLikeHeight,
+  getImageLikeWidth,
+  isWeChatMiniGame,
+  loadPlatformImage,
+} from '../platform/runtime';
 import { AssetRegistry } from './AssetRegistry';
 
 export interface VfxSpriteSpec {
@@ -66,6 +71,7 @@ export interface DecodedVfxPack {
   routeId?: RouteId;
   imgs: Partial<Record<VfxSpriteKey, HTMLImageElement | null>>;
   readyCount: number;
+  settledCount: number;
   totalConfigured: number;
 }
 
@@ -79,8 +85,30 @@ AssetRegistry.subscribe((scope) => {
   }
 });
 
-function loadVfxImage(url: string, onReady: (img: HTMLImageElement) => void): void {
-  loadPlatformImage(url, onReady);
+const vfxDecodeListeners = new Set<() => void>();
+
+export function subscribeVfxDecodeProgress(listener: () => void): () => void {
+  vfxDecodeListeners.add(listener);
+  return () => {
+    vfxDecodeListeners.delete(listener);
+  };
+}
+
+function loadVfxImage(
+  url: string,
+  onReady: (img: HTMLImageElement) => void,
+  onSettled?: () => void
+): void {
+  loadPlatformImage(url, onReady, () => {
+    onSettled?.();
+    vfxDecodeListeners.forEach((fn) => {
+      try {
+        fn();
+      } catch {
+        // Ignore
+      }
+    });
+  });
 }
 
 export function getDecodedVfxPack(routeId?: RouteId): DecodedVfxPack {
@@ -91,6 +119,7 @@ export function getDecodedVfxPack(routeId?: RouteId): DecodedVfxPack {
       routeId,
       imgs: {},
       readyCount: 0,
+      settledCount: 0,
       totalConfigured: 0,
     };
     vfxCache.set(cacheKey, pack);
@@ -104,10 +133,16 @@ export function getDecodedVfxPack(routeId?: RouteId): DecodedVfxPack {
       if (!url) return;
       target.totalConfigured += 1;
       target.imgs[key] = null;
-      loadVfxImage(url, (img) => {
-        target.imgs[key] = img;
-        target.readyCount += 1;
-      });
+      loadVfxImage(
+        url,
+        (img) => {
+          target.imgs[key] = img;
+          target.readyCount += 1;
+        },
+        () => {
+          target.settledCount += 1;
+        }
+      );
     });
   }
 
@@ -139,7 +174,11 @@ export function drawVfxSprite(
   ctx.save();
   ctx.globalAlpha *= alpha;
   if (spec.composite) {
-    ctx.globalCompositeOperation = spec.composite;
+    if (isWeChatMiniGame() && (spec.composite === 'screen' || spec.composite === 'multiply')) {
+      ctx.globalCompositeOperation = 'source-over';
+    } else {
+      ctx.globalCompositeOperation = spec.composite;
+    }
   }
   ctx.translate(x, y);
   if (rotationRad !== 0) {

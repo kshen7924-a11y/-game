@@ -9,6 +9,8 @@ export interface LimbDragSnapParams {
   startWorldPos: Vec2;
   aimWorldPos: Vec2;
   clampedPos: Vec2;
+  rawFingerWorldPos?: Vec2;
+  isRelativePad?: boolean;
   originHoldId: string | null;
   hasMovedOut: boolean;
   isTouch: boolean;
@@ -27,6 +29,7 @@ export interface LimbDragSnapResult {
   evalRes: ReturnType<typeof evaluateHoldGrab> | null;
   dynoEligible: boolean;
   autoAssisted: boolean;
+  inOriginCancelZone: boolean;
 }
 
 /**
@@ -35,6 +38,9 @@ export interface LimbDragSnapResult {
  * Philosophy: climbing challenge lives in route reading, stance balance, and
  * hold-type judgment — NOT pixel-perfect finger precision on glass.
  *
+ * - Pass 0 (Mobile Touch Return-to-Origin Cancel Zone):
+ *   Pulling back over the limb's starting hold cleanly cancels the drag without
+ *   neighboring hold magnets or directional corridors hijacking the abort.
  * - Pass 1 (Direct + Overshoot-Tolerant Magnetic Basin):
  *   Measures distance to BOTH lifted `aimWorldPos` and anatomical reach tip `clampedPos`
  *   on touch so overshooting past a hold along its direction keeps it cleanly locked,
@@ -53,6 +59,8 @@ export function resolveLimbDragSnap(params: LimbDragSnapParams): LimbDragSnapRes
     startWorldPos,
     aimWorldPos,
     clampedPos,
+    rawFingerWorldPos,
+    isRelativePad,
     originHoldId,
     hasMovedOut,
     isTouch,
@@ -63,8 +71,47 @@ export function resolveLimbDragSnap(params: LimbDragSnapParams): LimbDragSnapRes
 
   const limb = climber.limbs[limbId];
   const reachSnapR = isTouch ? Math.max(snapRadius, 74) : snapRadius;
+  const dynoSnapR = isTouch ? Math.max(snapRadius, 68) : snapRadius;
   const nonReachSnapR = isTouch ? Math.max(snapRadius * 0.85, 50) : snapRadius;
-  const stickyMult = isTouch ? 1.28 : 1.12;
+  const stickyMult = isTouch ? 1.32 : 1.12;
+
+  // Pass 0 (Mobile Touch): Generous return-to-origin cancel zone
+  // When pulling finger back onto the starting hold, suppress neighbor magnets unless the finger is
+  // directly sitting closer on an adjacent reachable hold.
+  if (isTouch && hasMovedOut && originHoldId !== null) {
+    const originHold = holdsMap.get(originHoldId);
+    if (originHold && !originHold.broken) {
+      const dAimOrigin = Math.hypot(originHold.x - aimWorldPos.x, originHold.y - aimWorldPos.y);
+      const dRawOrigin =
+        !isRelativePad && rawFingerWorldPos
+          ? Math.hypot(originHold.x - rawFingerWorldPos.x, originHold.y - rawFingerWorldPos.y)
+          : Infinity;
+      const dOrigin = Math.min(dAimOrigin, dRawOrigin);
+      const originCancelR = Math.max(25, originHold.radius + 14);
+      if (dOrigin <= originCancelR) {
+        let directAdjacentOverride = false;
+        for (const h of holds) {
+          if (h.broken || h.id === originHoldId) continue;
+          const dOtherAim = Math.hypot(h.x - aimWorldPos.x, h.y - aimWorldPos.y);
+          if (dOtherAim <= Math.min(reachSnapR, 28) && dOtherAim + 4 < dOrigin) {
+            if (evaluateHoldGrab(climber, limbId, h).ok) {
+              directAdjacentOverride = true;
+              break;
+            }
+          }
+        }
+        if (!directAdjacentOverride) {
+          return {
+            hold: null,
+            evalRes: null,
+            dynoEligible: false,
+            autoAssisted: false,
+            inOriginCancelZone: true,
+          };
+        }
+      }
+    }
+  }
 
   let bestHold: Hold | null = null;
   let bestEval: ReturnType<typeof evaluateHoldGrab> | null = null;
@@ -80,7 +127,7 @@ export function resolveLimbDragSnap(params: LimbDragSnapParams): LimbDragSnapRes
     const dClamped = Math.hypot(h.x - clampedPos.x, h.y - clampedPos.y);
     const effDist = isTouch ? Math.min(dAim, dClamped + 6) : dAim;
     const isPrev = prevSnapId === h.id;
-    const maxPossibleR = reachSnapR * (isPrev ? stickyMult : 1);
+    const maxPossibleR = Math.max(reachSnapR, dynoSnapR) * (isPrev ? stickyMult : 1);
     if (effDist > maxPossibleR) continue;
 
     // Never aggressively auto-pull back to the hold the player is trying to leave
@@ -91,18 +138,18 @@ export function resolveLimbDragSnap(params: LimbDragSnapParams): LimbDragSnapRes
     const isDyno =
       !evalRes.ok && hasMovedOut && isValidHandDynoTarget(climber, holdsMap, limbId, h);
 
-    const allowedR =
-      (evalRes.ok ? reachSnapR : nonReachSnapR) * (isPrev ? stickyMult : 1);
+    const baseAllowedR = evalRes.ok ? reachSnapR : isDyno ? dynoSnapR : nonReachSnapR;
+    const allowedR = baseAllowedR * (isPrev ? stickyMult : 1);
     if (effDist > allowedR) continue;
 
     let score = effDist;
     if (evalRes.ok) {
       score -= isTouch ? 34 : 14;
     } else if (isDyno) {
-      score -= isTouch ? 16 : 6;
+      score -= isTouch ? 24 : 6;
     }
     if (isPrev) {
-      score -= isTouch ? 14 : 5;
+      score -= isTouch ? (isDyno ? 26 : 14) : 5;
     }
     if (isOrigin) {
       score += 42;
@@ -123,11 +170,12 @@ export function resolveLimbDragSnap(params: LimbDragSnapParams): LimbDragSnapRes
       evalRes: bestEval,
       dynoEligible: bestDyno,
       autoAssisted: false,
+      inOriginCancelZone: false,
     };
   }
 
   // Pass 2 (Mobile Touch Only): Directional Intent Corridor Auto-Snap
-  // When the player drags a limb generally toward a reachable hold, assist the final snap.
+  // When the player drags a limb generally toward a reachable (or dyno-eligible) hold, assist the snap.
   const dragDx = aimWorldPos.x - startWorldPos.x;
   const dragDy = aimWorldPos.y - startWorldPos.y;
   const dragLen = Math.hypot(dragDx, dragDy);
@@ -138,6 +186,7 @@ export function resolveLimbDragSnap(params: LimbDragSnapParams): LimbDragSnapRes
 
     let assistHold: Hold | null = null;
     let assistEval: ReturnType<typeof evaluateHoldGrab> | null = null;
+    let assistDyno = false;
     let assistScore = Infinity;
 
     for (const h of holds) {
@@ -164,14 +213,20 @@ export function resolveLimbDragSnap(params: LimbDragSnapParams): LimbDragSnapRes
       if (perp > 58) continue;
 
       const evalRes = evaluateHoldGrab(climber, limbId, h);
-      if (!evalRes.ok) continue;
+      const isDyno = !evalRes.ok && isValidHandDynoTarget(climber, holdsMap, limbId, h);
+      if (!evalRes.ok && !isDyno) continue;
 
       const isPrev = prevSnapId === h.id;
-      const score = perp * 1.35 + nearDist * 0.65 - (isPrev ? 12 : 0);
+      const score =
+        perp * 1.35 +
+        nearDist * 0.65 +
+        (evalRes.ok ? 0 : 28) -
+        (isPrev ? (isDyno ? 22 : 12) : 0);
       if (score < assistScore) {
         assistScore = score;
         assistHold = h;
         assistEval = evalRes;
+        assistDyno = isDyno;
       }
     }
 
@@ -179,8 +234,9 @@ export function resolveLimbDragSnap(params: LimbDragSnapParams): LimbDragSnapRes
       return {
         hold: assistHold,
         evalRes: assistEval,
-        dynoEligible: false,
+        dynoEligible: assistDyno,
         autoAssisted: true,
+        inOriginCancelZone: false,
       };
     }
   }
@@ -190,13 +246,14 @@ export function resolveLimbDragSnap(params: LimbDragSnapParams): LimbDragSnapRes
     evalRes: bestEval,
     dynoEligible: bestDyno,
     autoAssisted: false,
+    inOriginCancelZone: false,
   };
 }
 
 /**
  * Mobile touch release rescue: prevents thumb-liftoff micro-drift from dropping a
  * hold that was locked moments before release, or missing a reachable hold right beside
- * the released limb tip.
+ * the released limb tip. Respects intentional return-to-origin cancellation.
  */
 export function resolveTouchReleaseHold(params: {
   drag: LimbDragState;
@@ -214,6 +271,11 @@ export function resolveTouchReleaseHold(params: {
 }): Hold | null {
   const { drag, climber, holds, holdsMap, nowMs, snapRadius, isValidHandDynoTarget } = params;
 
+  // Deliberate return-to-origin cancel: never rescue a previous neighboring snap
+  if (drag.isTouch && drag.inOriginCancelZone) {
+    return null;
+  }
+
   if (drag.snappedHold && drag.canGrab && !drag.snappedHold.broken) {
     return drag.snappedHold;
   }
@@ -222,12 +284,12 @@ export function resolveTouchReleaseHold(params: {
     return drag.snappedHold;
   }
 
-  // 1. Recover recently locked reachable hold if thumb rolled slightly during liftoff (220ms grace)
+  // 1. Recover recently locked reachable hold if thumb rolled slightly during liftoff (280ms grace)
   if (
     drag.lastValidSnapHold &&
     !drag.lastValidSnapHold.broken &&
     typeof drag.lastValidSnapAtMs === 'number' &&
-    nowMs - drag.lastValidSnapAtMs <= 220
+    nowMs - drag.lastValidSnapAtMs <= 280
   ) {
     const recheck = evaluateHoldGrab(climber, drag.limbId, drag.lastValidSnapHold);
     if (recheck.ok) {
@@ -243,9 +305,11 @@ export function resolveTouchReleaseHold(params: {
     holds,
     holdsMap,
     limbId: drag.limbId,
-    startWorldPos: drag.startWorldPos,
+    startWorldPos: drag.limbStartWorldPos ?? drag.startWorldPos,
     aimWorldPos: aimPos,
     clampedPos: limbPos,
+    rawFingerWorldPos: drag.rawFingerWorldPos,
+    isRelativePad: drag.isRelativePad,
     originHoldId: drag.originHoldId,
     hasMovedOut: drag.hasMovedOut,
     isTouch: true,
@@ -253,6 +317,10 @@ export function resolveTouchReleaseHold(params: {
     prevSnapId: drag.lastValidSnapHold?.id ?? drag.snappedHold?.id ?? null,
     isValidHandDynoTarget,
   });
+
+  if (fallback.inOriginCancelZone) {
+    return null;
+  }
 
   if (fallback.hold && fallback.evalRes?.ok) {
     return fallback.hold;

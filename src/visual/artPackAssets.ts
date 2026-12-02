@@ -3,6 +3,7 @@ import {
   createPlatformOffscreenCanvas,
   getImageLikeHeight,
   getImageLikeWidth,
+  isWeChatMiniGame,
   loadPlatformImage,
 } from '../platform/runtime';
 import { AssetRegistry, ORDERED_HOLD_KEYS } from './AssetRegistry';
@@ -143,6 +144,7 @@ export interface DecodedArtPack {
   /** Per-hold override mask aligned with holdImgs[0..9] (skips procedural tinting on custom hold art) */
   customHoldMask: boolean[];
   readyCount: number;
+  settledCount: number;
   totalCount: number;
   wideReady: boolean;
 }
@@ -337,11 +339,35 @@ export function overrideHoldOverlay(
 const packCache = new Map<string, DecodedArtPack>();
 const loadingStarted = new Set<string>();
 
+function arePackUrlsEqual(a: ArtPackUrls, b: ArtPackUrls): boolean {
+  if (
+    a.start !== b.start ||
+    a.wall !== b.wall ||
+    a.wallDetailOverlay !== b.wallDetailOverlay ||
+    a.summitNear !== b.summitNear ||
+    a.wideEnding !== b.wideEnding
+  ) {
+    return false;
+  }
+  if (a.holds.length !== b.holds.length) return false;
+  for (let i = 0; i < a.holds.length; i++) {
+    if (a.holds[i] !== b.holds[i]) return false;
+  }
+  return true;
+}
+
 AssetRegistry.subscribe((scope) => {
   if (scope === 'all' || scope === 'walls' || scope === 'holds') {
     syncArtPackManifestSnapshots();
-    packCache.clear();
-    loadingStarted.clear();
+    // Incremental invalidation: only drop packs whose resolved URLs actually changed so
+    // concurrent subpackage loads (granite / ice / summits) never wipe already-decoded textures.
+    packCache.forEach((existing, cacheKey) => {
+      const nextUrls = resolveArtPackUrls(existing.id, existing.routeId);
+      if (!arePackUrlsEqual(existing.urls, nextUrls)) {
+        packCache.delete(cacheKey);
+        loadingStarted.delete(cacheKey);
+      }
+    });
   }
 });
 
@@ -353,6 +379,7 @@ function createOffscreenCanvas(w: number, h: number): HTMLCanvasElement | null {
  * Builds a one-time cached vertically seamless wall tile from the climbing wall PNG.
  * Overlaps the bottom strip smoothly onto the top via linear alpha feather so the wrap
  * seam falls between adjacent rows of the original painting (zero visible horizontal seam).
+ * Uses pure source-over alpha bands on WeChat Mini Game to avoid native `destination-in` bugs.
  */
 function buildSeamlessWallTile(wallImg: HTMLImageElement): HTMLCanvasElement | null {
   const w = getImageLikeWidth(wallImg);
@@ -361,39 +388,64 @@ function buildSeamlessWallTile(wallImg: HTMLImageElement): HTMLCanvasElement | n
 
   const overlap = Math.max(64, Math.round(h * 0.16));
   const tileH = h - overlap;
+  if (tileH <= 0) return null;
+
   const tileCanvas = createOffscreenCanvas(w, tileH);
-  const stripCanvas = createOffscreenCanvas(w, overlap);
-  if (!tileCanvas || !stripCanvas) return null;
-
+  if (!tileCanvas) return null;
   const tctx = tileCanvas.getContext('2d');
-  const sctx = stripCanvas.getContext('2d');
-  if (!tctx || !sctx) return null;
+  if (!tctx) return null;
 
-  // Base body: rows [0 .. tileH - 1]
-  tctx.drawImage(wallImg, 0, 0, w, tileH, 0, 0, w, tileH);
+  try {
+    // Base body: rows [0 .. tileH - 1]
+    tctx.drawImage(wallImg, 0, 0, w, tileH, 0, 0, w, tileH);
 
-  // Extract bottom strip: rows [tileH .. h - 1]
-  sctx.drawImage(wallImg, 0, tileH, w, overlap, 0, 0, w, overlap);
-  // Mask strip with smooth top-to-bottom alpha ramp (1.0 at y=0 -> 0.0 at y=overlap)
-  sctx.globalCompositeOperation = 'destination-in';
-  const grad = sctx.createLinearGradient(0, 0, 0, overlap);
-  grad.addColorStop(0, 'rgba(0, 0, 0, 1)');
-  grad.addColorStop(0.55, 'rgba(0, 0, 0, 0.48)');
-  grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-  sctx.fillStyle = grad;
-  sctx.fillRect(0, 0, w, overlap);
+    if (isWeChatMiniGame()) {
+      // Pure source-over sliced alpha blend (100% immune to WeChat offscreen destination-in blackout)
+      const slices = 24;
+      const sliceH = overlap / slices;
+      tctx.save();
+      for (let i = 0; i < slices; i++) {
+        const t = (i + 0.5) / slices;
+        const alpha = Math.max(0, Math.min(1, 1 - t));
+        if (alpha <= 0.01) continue;
+        const sy = tileH + i * sliceH;
+        const dy = i * sliceH;
+        const sh = Math.min(h - sy, sliceH + 0.75);
+        if (sh <= 0) continue;
+        tctx.globalAlpha = alpha;
+        tctx.drawImage(wallImg, 0, sy, w, sh, 0, dy, w, sh);
+      }
+      tctx.restore();
+      return tileCanvas;
+    }
 
-  // Composite feathered bottom strip onto top of tile so row(tileH - 1) seamlessly meets row(0)
-  tctx.drawImage(stripCanvas, 0, 0);
-  return tileCanvas;
+    const stripCanvas = createOffscreenCanvas(w, overlap);
+    const sctx = stripCanvas?.getContext('2d');
+    if (!stripCanvas || !sctx) return tileCanvas;
+
+    // Extract bottom strip: rows [tileH .. h - 1]
+    sctx.drawImage(wallImg, 0, tileH, w, overlap, 0, 0, w, overlap);
+    // Mask strip with smooth top-to-bottom alpha ramp (1.0 at y=0 -> 0.0 at y=overlap)
+    sctx.globalCompositeOperation = 'destination-in';
+    const grad = sctx.createLinearGradient(0, 0, 0, overlap);
+    grad.addColorStop(0, 'rgba(0, 0, 0, 1)');
+    grad.addColorStop(0.55, 'rgba(0, 0, 0, 0.48)');
+    grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    sctx.fillStyle = grad;
+    sctx.fillRect(0, 0, w, overlap);
+
+    // Composite feathered bottom strip onto top of tile so row(tileH - 1) seamlessly meets row(0)
+    tctx.drawImage(stripCanvas, 0, 0);
+    return tileCanvas;
+  } catch {
+    return null;
+  }
 }
 
 /**
  * Builds a one-time cached plate with softly alpha-feathered top and/or bottom edges
  * so start/summit plates blend invisibly into the tiled climbing wall.
- *
- * IMPORTANT: Canvas 2D 'destination-in' clears every pixel outside the drawn shape, so we MUST
- * apply a SINGLE full-canvas gradient with a SINGLE fillRect(0, 0, w, h) — never two fillRects!
+ * Uses pure source-over sliced alpha on WeChat Mini Game to avoid native `destination-in` bugs.
  */
 function buildFeatheredPlate(
   img: HTMLImageElement | HTMLCanvasElement,
@@ -409,38 +461,114 @@ function buildFeatheredPlate(
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
 
-  ctx.drawImage(img, 0, 0, w, h);
-  ctx.globalCompositeOperation = 'destination-in';
+  try {
+    if (isWeChatMiniGame()) {
+      ctx.clearRect(0, 0, w, h);
+      const topH = Math.round(h * Math.max(0, Math.min(0.45, topFeatherRatio)));
+      const botH = Math.round(h * Math.max(0, Math.min(0.45, bottomFeatherRatio)));
+      const midY = topH;
+      const midH = Math.max(0, h - topH - botH);
 
-  const grad = ctx.createLinearGradient(0, 0, 0, h);
-  if (topFeatherRatio > 0) {
-    grad.addColorStop(0, 'rgba(0, 0, 0, 0)');
-    grad.addColorStop(topFeatherRatio * 0.45, 'rgba(0, 0, 0, 0.52)');
-    grad.addColorStop(topFeatherRatio, 'rgba(0, 0, 0, 1)');
-  } else {
-    grad.addColorStop(0, 'rgba(0, 0, 0, 1)');
+      // Opaque core in a single crisp draw call
+      if (midH > 0) {
+        ctx.globalAlpha = 1;
+        ctx.drawImage(img, 0, midY, w, midH, 0, midY, w, midH);
+      }
+
+      // Smooth top feather (0 -> 1)
+      if (topH > 0) {
+        const slices = 18;
+        const step = topH / slices;
+        for (let i = 0; i < slices; i++) {
+          const t = (i + 0.5) / slices;
+          const sy = i * step;
+          const sh = Math.min(topH - sy, step + 0.75);
+          if (sh <= 0) continue;
+          ctx.globalAlpha = t * t * (3 - 2 * t);
+          ctx.drawImage(img, 0, sy, w, sh, 0, sy, w, sh);
+        }
+      }
+
+      // Smooth bottom feather (1 -> 0)
+      if (botH > 0) {
+        const slices = 18;
+        const step = botH / slices;
+        const startY = h - botH;
+        for (let i = 0; i < slices; i++) {
+          const t = 1 - (i + 0.5) / slices;
+          const sy = startY + i * step;
+          const sh = Math.min(h - sy, step + 0.75);
+          if (sh <= 0) continue;
+          ctx.globalAlpha = t * t * (3 - 2 * t);
+          ctx.drawImage(img, 0, sy, w, sh, 0, sy, w, sh);
+        }
+      }
+      ctx.globalAlpha = 1;
+      return canvas;
+    }
+
+    ctx.drawImage(img, 0, 0, w, h);
+    ctx.globalCompositeOperation = 'destination-in';
+
+    const grad = ctx.createLinearGradient(0, 0, 0, h);
+    if (topFeatherRatio > 0) {
+      grad.addColorStop(0, 'rgba(0, 0, 0, 0)');
+      grad.addColorStop(topFeatherRatio * 0.45, 'rgba(0, 0, 0, 0.52)');
+      grad.addColorStop(topFeatherRatio, 'rgba(0, 0, 0, 1)');
+    } else {
+      grad.addColorStop(0, 'rgba(0, 0, 0, 1)');
+    }
+
+    if (bottomFeatherRatio > 0) {
+      grad.addColorStop(1 - bottomFeatherRatio, 'rgba(0, 0, 0, 1)');
+      grad.addColorStop(1 - bottomFeatherRatio * 0.45, 'rgba(0, 0, 0, 0.52)');
+      grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    } else {
+      grad.addColorStop(1, 'rgba(0, 0, 0, 1)');
+    }
+
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, w, h);
+    ctx.globalCompositeOperation = 'source-over';
+
+    return canvas;
+  } catch {
+    return null;
   }
+}
 
-  if (bottomFeatherRatio > 0) {
-    grad.addColorStop(1 - bottomFeatherRatio, 'rgba(0, 0, 0, 1)');
-    grad.addColorStop(1 - bottomFeatherRatio * 0.45, 'rgba(0, 0, 0, 0.52)');
-    grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
-  } else {
-    grad.addColorStop(1, 'rgba(0, 0, 0, 1)');
-  }
+const artPackDecodeListeners = new Set<() => void>();
 
-  ctx.fillStyle = grad;
-  ctx.fillRect(0, 0, w, h);
-  ctx.globalCompositeOperation = 'source-over';
+export function subscribeArtPackDecodeProgress(listener: () => void): () => void {
+  artPackDecodeListeners.add(listener);
+  return () => {
+    artPackDecodeListeners.delete(listener);
+  };
+}
 
-  return canvas;
+function notifyArtPackDecodeProgress(): void {
+  artPackDecodeListeners.forEach((fn) => {
+    try {
+      fn();
+    } catch {
+      // Ignore listener errors
+    }
+  });
 }
 
 function loadAndDecodeImage(
   url: string,
-  onReady: (img: HTMLImageElement) => void
+  onReady: (img: HTMLImageElement) => void,
+  onSettled?: () => void
 ): void {
-  loadPlatformImage(url, onReady);
+  if (!url || !url.trim()) {
+    onSettled?.();
+    return;
+  }
+  loadPlatformImage(url, onReady, () => {
+    onSettled?.();
+    notifyArtPackDecodeProgress();
+  });
 }
 
 export function getDecodedArtPack(packId: ArtPackId, routeId?: RouteId): DecodedArtPack {
@@ -455,9 +583,17 @@ export function getDecodedArtPack(packId: ArtPackId, routeId?: RouteId): Decoded
     const hasCustomWall = Boolean(routeOv?.walls?.climbingWall);
     const hasCustomSummitNear = Boolean(routeOv?.walls?.summitNear);
     const customHoldMask = ORDERED_HOLD_KEYS.map((key) => Boolean(routeOv?.holds?.[key]));
-    const overlayCount = Object.values(urls.holdOverlays ?? {}).filter(Boolean).length;
-    const specialCount = Object.values(urls.specialHolds ?? {}).filter(Boolean).length;
-    const detailCount = urls.wallDetailOverlay ? 1 : 0;
+    const coreWallCount = [urls.wall, urls.start, urls.summitNear, urls.wideEnding].filter(
+      (u) => Boolean(u && u.trim())
+    ).length;
+    const holdCount = urls.holds.filter((u) => Boolean(u && u.trim())).length;
+    const overlayCount = Object.values(urls.holdOverlays ?? {}).filter(
+      (u) => Boolean(u && u.trim())
+    ).length;
+    const specialCount = Object.values(urls.specialHolds ?? {}).filter(
+      (u) => Boolean(u && u.trim())
+    ).length;
+    const detailCount = urls.wallDetailOverlay && urls.wallDetailOverlay.trim() ? 1 : 0;
     pack = {
       id: packId,
       routeId: activeRouteId,
@@ -480,7 +616,8 @@ export function getDecodedArtPack(packId: ArtPackId, routeId?: RouteId): Decoded
       hasCustomSummitNear,
       customHoldMask,
       readyCount: 0,
-      totalCount: 14 + overlayCount + specialCount + detailCount,
+      settledCount: 0,
+      totalCount: coreWallCount + holdCount + overlayCount + specialCount + detailCount,
       wideReady: false,
     };
     packCache.set(cacheKey, pack);
@@ -490,77 +627,117 @@ export function getDecodedArtPack(packId: ArtPackId, routeId?: RouteId): Decoded
     loadingStarted.add(cacheKey);
     const targetPack = pack;
     const urls = targetPack.urls;
+    const markSettled = () => {
+      targetPack.settledCount += 1;
+    };
 
-    loadAndDecodeImage(urls.wall, (img) => {
-      targetPack.wallImg = img;
-      const baseTile = buildSeamlessWallTile(img);
-      targetPack.seamlessWallTile =
-        baseTile && targetPack.routeTheme && !targetPack.hasCustomWall
-          ? buildRouteThemedWallTile(baseTile, targetPack.routeTheme)
-          : baseTile;
-      targetPack.readyCount += 1;
-    });
-
-    if (urls.wallDetailOverlay) {
-      loadAndDecodeImage(urls.wallDetailOverlay, (img) => {
-        targetPack.wallDetailOverlayImg = img;
-        targetPack.readyCount += 1;
-      });
+    if (urls.wall && urls.wall.trim()) {
+      loadAndDecodeImage(
+        urls.wall,
+        (img) => {
+          targetPack.wallImg = img;
+          const baseTile = buildSeamlessWallTile(img);
+          targetPack.seamlessWallTile =
+            baseTile && targetPack.routeTheme && !targetPack.hasCustomWall
+              ? buildRouteThemedWallTile(baseTile, targetPack.routeTheme)
+              : baseTile;
+          targetPack.readyCount += 1;
+        },
+        markSettled
+      );
     }
 
-    loadAndDecodeImage(urls.start, (img) => {
-      targetPack.startImg = img;
-      // Theme opaque start plate first (unless route supplies bespoke full-color start art),
-      // THEN feather top 18% & bottom 5% so edges blend invisibly into the climbing wall.
-      let startSource: HTMLImageElement | HTMLCanvasElement = img;
-      if (targetPack.routeTheme && !targetPack.hasCustomStart) {
-        const opaqueStart = createOffscreenCanvas(
-          getImageLikeWidth(img),
-          getImageLikeHeight(img)
-        );
-        const octx = opaqueStart?.getContext('2d');
-        if (opaqueStart && octx) {
-          octx.drawImage(img, 0, 0);
-          startSource = buildRouteThemedWallTile(opaqueStart, targetPack.routeTheme);
-        }
-      }
-      targetPack.startPlateFeathered = buildFeatheredPlate(startSource, 0.18, 0.05);
-      targetPack.readyCount += 1;
-    });
+    if (urls.wallDetailOverlay && urls.wallDetailOverlay.trim()) {
+      loadAndDecodeImage(
+        urls.wallDetailOverlay,
+        (img) => {
+          targetPack.wallDetailOverlayImg = img;
+          targetPack.readyCount += 1;
+        },
+        markSettled
+      );
+    }
 
-    loadAndDecodeImage(urls.summitNear, (img) => {
-      targetPack.summitNearImg = img;
-      // Keep top 82% (sky, distant peaks, summit crest & upper rock) 100% opaque, feather bottom 18% into 02-wall
-      targetPack.summitNearFeathered = buildFeatheredPlate(img, 0, 0.18);
-      targetPack.readyCount += 1;
-    });
+    if (urls.start && urls.start.trim()) {
+      loadAndDecodeImage(
+        urls.start,
+        (img) => {
+          targetPack.startImg = img;
+          // Theme opaque start plate first (unless route supplies bespoke full-color start art),
+          // THEN feather top 18% & bottom 5% so edges blend invisibly into the climbing wall.
+          let startSource: HTMLImageElement | HTMLCanvasElement = img;
+          if (targetPack.routeTheme && !targetPack.hasCustomStart) {
+            const opaqueStart = createOffscreenCanvas(
+              getImageLikeWidth(img),
+              getImageLikeHeight(img)
+            );
+            const octx = opaqueStart?.getContext('2d');
+            if (opaqueStart && octx) {
+              octx.drawImage(img, 0, 0);
+              startSource = buildRouteThemedWallTile(opaqueStart, targetPack.routeTheme);
+            }
+          }
+          targetPack.startPlateFeathered = buildFeatheredPlate(startSource, 0.18, 0.05);
+          targetPack.readyCount += 1;
+        },
+        markSettled
+      );
+    }
 
-    loadAndDecodeImage(urls.wideEnding, (img) => {
-      targetPack.wideEndingImg = img;
-      targetPack.wideReady = true;
-      targetPack.readyCount += 1;
-    });
+    if (urls.summitNear && urls.summitNear.trim()) {
+      loadAndDecodeImage(
+        urls.summitNear,
+        (img) => {
+          targetPack.summitNearImg = img;
+          // Keep top 82% (sky, distant peaks, summit crest & upper rock) 100% opaque, feather bottom 18% into 02-wall
+          targetPack.summitNearFeathered = buildFeatheredPlate(img, 0, 0.18);
+          targetPack.readyCount += 1;
+        },
+        markSettled
+      );
+    }
+
+    if (urls.wideEnding && urls.wideEnding.trim()) {
+      loadAndDecodeImage(
+        urls.wideEnding,
+        (img) => {
+          targetPack.wideEndingImg = img;
+          targetPack.wideReady = true;
+          targetPack.readyCount += 1;
+        },
+        markSettled
+      );
+    }
 
     urls.holds.forEach((holdUrl, idx) => {
-      loadAndDecodeImage(holdUrl, (img) => {
-        targetPack.holdImgs[idx] = img;
-        targetPack.routeHoldCanvases[idx] =
-          targetPack.routeTheme && !targetPack.customHoldMask[idx]
-            ? buildRouteThemedHoldCanvas(img, targetPack.routeTheme)
-            : null;
-        targetPack.readyCount += 1;
-      });
+      if (!holdUrl || !holdUrl.trim()) return;
+      loadAndDecodeImage(
+        holdUrl,
+        (img) => {
+          targetPack.holdImgs[idx] = img;
+          targetPack.routeHoldCanvases[idx] =
+            targetPack.routeTheme && !targetPack.customHoldMask[idx]
+              ? buildRouteThemedHoldCanvas(img, targetPack.routeTheme)
+              : null;
+          targetPack.readyCount += 1;
+        },
+        markSettled
+      );
     });
 
     if (urls.holdOverlays) {
       (Object.entries(urls.holdOverlays) as [keyof HoldOverlayUrls, string | undefined][]).forEach(
         ([slot, overlayUrl]) => {
-          if (!overlayUrl) return;
+          if (!overlayUrl || !overlayUrl.trim()) return;
           targetPack.holdOverlayImgs[slot] = null;
-          loadAndDecodeImage(overlayUrl, (img) => {
-            targetPack.holdOverlayImgs[slot] = img;
-            targetPack.readyCount += 1;
-          });
+          loadAndDecodeImage(
+            overlayUrl,
+            (img) => {
+              targetPack.holdOverlayImgs[slot] = img;
+              targetPack.readyCount += 1;
+            },
+            markSettled
+          );
         }
       );
     }
@@ -568,12 +745,16 @@ export function getDecodedArtPack(packId: ArtPackId, routeId?: RouteId): Decoded
     if (urls.specialHolds) {
       (Object.entries(urls.specialHolds) as [keyof SpecialHoldUrls, string | undefined][]).forEach(
         ([slot, specialUrl]) => {
-          if (!specialUrl) return;
+          if (!specialUrl || !specialUrl.trim()) return;
           targetPack.specialHoldImgs[slot] = null;
-          loadAndDecodeImage(specialUrl, (img) => {
-            targetPack.specialHoldImgs[slot] = img;
-            targetPack.readyCount += 1;
-          });
+          loadAndDecodeImage(
+            specialUrl,
+            (img) => {
+              targetPack.specialHoldImgs[slot] = img;
+              targetPack.readyCount += 1;
+            },
+            markSettled
+          );
         }
       );
     }

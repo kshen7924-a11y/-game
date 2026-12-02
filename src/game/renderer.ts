@@ -13,7 +13,6 @@ import {
 import { hasHoldHintsEnabled, MountainWorld } from './mountain';
 import {
   computeControlHandlesLayout,
-  CONTROL_NODE_LABELS,
   ControlHandlesLayout,
 } from './controlHandles';
 import {
@@ -194,6 +193,7 @@ export interface RenderParams {
   weatherIncident?: WeatherIncidentState | null;
   microWindow?: MicroWeatherWindow | null;
   gender?: ClimberGender;
+  pendingTapHoldId?: string | null;
 }
 
 export function renderGameFrame(params: RenderParams) {
@@ -235,6 +235,7 @@ export function renderGameFrame(params: RenderParams) {
     weatherIncident = null,
     microWindow = null,
     gender = 'male',
+    pendingTapHoldId = null,
   } = params;
 
   const showHoldHints = hasHoldHintsEnabled(world.route);
@@ -2300,6 +2301,34 @@ export function renderGameFrame(params: RenderParams) {
     ctx.restore();
   }
 
+  // 4E-3. Pending Multi-Limb Tap Target Ring (clean diegetic amber pulse on the tapped hold)
+  if (
+    pendingTapHoldId &&
+    phase === 'PLAYING' &&
+    !isReadingRoute &&
+    !climber.isFalling &&
+    !climber.dynoFlight
+  ) {
+    const targetHold = world.holds.find((h) => h.id === pendingTapHoldId && !h.broken);
+    if (targetHold) {
+      const pulse = 0.5 + 0.5 * Math.sin(timeSec * 8.5);
+      const r = targetHold.radius + 6.5 + pulse * 3.5;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(20, 24, 32, 0.55)';
+      ctx.lineWidth = 4.2;
+      ctx.beginPath();
+      ctx.arc(targetHold.x, targetHold.y, r, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = `rgba(251, 191, 36, ${0.78 + pulse * 0.22})`;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      ctx.arc(targetHold.x, targetHold.y, r, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
+  }
+
   // 4F. Summit Zoom-Out Route Trail & Animated Playback
   if (phase === 'SUMMIT' && climber.routeHistory.length > 1) {
     const totalPts = climber.routeHistory.length;
@@ -2632,245 +2661,147 @@ export function renderGameFrame(params: RenderParams) {
     );
     const lockAccent = showHoldHints
       ? activeLimbDrag.canGrab
-        ? '#34D399'
-        : '#EF4444'
-      : '#F59E0B';
+        ? 'rgba(254, 243, 199, 0.94)'
+        : 'rgba(239, 68, 68, 0.88)'
+      : 'rgba(254, 243, 199, 0.9)';
 
     if (showHoldHints) {
-      // Subtle anatomical reach envelope around root (Beginner/Intro tiers only)
-      ctx.strokeStyle = 'rgba(248, 250, 252, 0.24)';
-      ctx.lineWidth = 1.4;
-      ctx.setLineDash([4, 5]);
+      // Whisper-faint anatomical reach arc around root (Beginner/Intro tiers only)
+      ctx.strokeStyle = 'rgba(248, 250, 252, 0.16)';
+      ctx.lineWidth = 1.1;
+      ctx.setLineDash([4, 6]);
       ctx.beginPath();
       ctx.arc(root.x, root.y, maxReachR, 0, Math.PI * 2);
       ctx.stroke();
 
-      // Drag vector line from limb end to targetPos
-      const lineColor = snap
-        ? activeLimbDrag.canGrab
-          ? '#34D399'
-          : '#EF4444'
-        : 'rgba(245, 158, 11, 0.85)';
-      ctx.strokeStyle = lineColor;
-      ctx.lineWidth = 2;
-      ctx.setLineDash([5, 4]);
-      ctx.beginPath();
-      ctx.moveTo(dragLimb.pos.x, dragLimb.pos.y);
-      ctx.lineTo(
-        snap ? snap.x : activeLimbDrag.targetPos.x,
-        snap ? snap.y : activeLimbDrag.targetPos.y
-      );
-      ctx.stroke();
+      // Subtle drag hairline on desktop only (on touch, limb glides directly onto locked hold)
+      if (!isTouchAiming) {
+        ctx.strokeStyle = snap
+          ? activeLimbDrag.canGrab
+            ? 'rgba(254, 243, 199, 0.52)'
+            : 'rgba(239, 68, 68, 0.65)'
+          : 'rgba(254, 243, 199, 0.42)';
+        ctx.lineWidth = 1.4;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(dragLimb.pos.x, dragLimb.pos.y);
+        ctx.lineTo(
+          snap ? snap.x : activeLimbDrag.targetPos.x,
+          snap ? snap.y : activeLimbDrag.targetPos.y
+        );
+        ctx.stroke();
+      }
       ctx.setLineDash([]);
     }
 
-    if (isTouchAiming && activeLimbDrag.aimWorldPos) {
+    // Mobile touch hold-anchored preview: subtle origin-hold indicator & clean return-to-origin cancel cue
+    if (isTouchAiming && activeLimbDrag.originHoldId) {
+      const originHold = world.holds.find((h) => h.id === activeLimbDrag.originHoldId);
+      if (originHold && !originHold.broken) {
+        if (activeLimbDrag.inOriginCancelZone && activeLimbDrag.hasMovedOut) {
+          const cancelR = originHold.radius + 6.5;
+          ctx.strokeStyle = 'rgba(15, 23, 42, 0.55)';
+          ctx.lineWidth = 3.2;
+          ctx.setLineDash([4, 3]);
+          ctx.beginPath();
+          ctx.arc(originHold.x, originHold.y, cancelR, 0, Math.PI * 2);
+          ctx.stroke();
+
+          ctx.strokeStyle = 'rgba(244, 241, 234, 0.92)';
+          ctx.lineWidth = 1.7;
+          ctx.beginPath();
+          ctx.arc(originHold.x, originHold.y, cancelR, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          const badgeY = originHold.y - originHold.radius - 16;
+          ctx.fillStyle = 'rgba(20, 24, 32, 0.86)';
+          ctx.strokeStyle = 'rgba(244, 241, 234, 0.45)';
+          ctx.lineWidth = 1.0;
+          ctx.beginPath();
+          ctx.roundRect(originHold.x - 28, badgeY - 8, 56, 16, 4);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = '#F4F1EA';
+          ctx.font = '600 9px "Plus Jakarta Sans", sans-serif';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText('松手回原点', originHold.x, badgeY);
+        } else if (activeLimbDrag.previewAnchored && activeLimbDrag.hasMovedOut) {
+          ctx.strokeStyle = 'rgba(244, 241, 234, 0.46)';
+          ctx.lineWidth = 1.35;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.arc(originHold.x, originHold.y, originHold.radius + 3.5, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+      }
+    }
+
+    // Ultra-clean open-air touch aim dot (only while searching between holds; disappears on snap or origin cancel)
+    if (isTouchAiming && activeLimbDrag.aimWorldPos && !snap && !activeLimbDrag.inOriginCancelZone) {
       const aimPos = activeLimbDrag.aimWorldPos;
       const rawFinger = activeLimbDrag.rawFingerWorldPos;
-      const aimColor = snap
-        ? lockAccent
-        : showHoldHints
-          ? 'rgba(251, 191, 36, 0.95)'
-          : 'rgba(248, 250, 252, 0.9)';
-      const dashFlowOffset = -timeSec * 26;
 
-      // Layer 1 & 2: Translucent finger-contact anchor ring + animated dashed sightline up to lifted aim reticle
-      if (rawFinger && liftWorldDist > 5) {
-        // Subtle finger contact anchor beneath thumb pad
-        ctx.fillStyle = 'rgba(15, 23, 42, 0.3)';
-        ctx.strokeStyle = 'rgba(248, 250, 252, 0.48)';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.arc(rawFinger.x, rawFinger.y, 11, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-
-        ctx.fillStyle = 'rgba(248, 250, 252, 0.72)';
-        ctx.beginPath();
-        ctx.arc(rawFinger.x, rawFinger.y, 2.3, 0, Math.PI * 2);
-        ctx.fill();
-
+      if (!activeLimbDrag.isRelativePad && rawFinger && liftWorldDist > 10) {
         const ang = Math.atan2(aimPos.y - rawFinger.y, aimPos.x - rawFinger.x);
-        const startX = rawFinger.x + Math.cos(ang) * 11;
-        const startY = rawFinger.y + Math.sin(ang) * 11;
-        const endX = aimPos.x - Math.cos(ang) * 8;
-        const endY = aimPos.y - Math.sin(ang) * 8;
+        const startX = rawFinger.x + Math.cos(ang) * 8;
+        const startY = rawFinger.y + Math.sin(ang) * 8;
+        const endX = aimPos.x - Math.cos(ang) * 5;
+        const endY = aimPos.y - Math.sin(ang) * 5;
 
-        // Dark ink casing behind dashed sightline for outdoor rock contrast
-        ctx.strokeStyle = 'rgba(15, 23, 42, 0.62)';
-        ctx.lineWidth = 3.4;
-        ctx.setLineDash([5, 4]);
-        ctx.lineDashOffset = dashFlowOffset;
-        ctx.beginPath();
-        ctx.moveTo(startX, startY);
-        ctx.lineTo(endX, endY);
-        ctx.stroke();
-
-        // Crisp high-contrast animated dashed sightline
-        ctx.strokeStyle = aimColor;
-        ctx.lineWidth = 1.9;
-        ctx.setLineDash([5, 4]);
-        ctx.lineDashOffset = dashFlowOffset;
+        ctx.strokeStyle = 'rgba(248, 250, 252, 0.24)';
+        ctx.lineWidth = 1.0;
+        ctx.setLineDash([3, 4]);
         ctx.beginPath();
         ctx.moveTo(startX, startY);
         ctx.lineTo(endX, endY);
         ctx.stroke();
         ctx.setLineDash([]);
-        ctx.lineDashOffset = 0;
       }
 
-      // Magnetic tether guide beam from lifted aim reticle directly to locked hold
-      if (snap && Math.hypot(snap.x - aimPos.x, snap.y - aimPos.y) > 6) {
-        ctx.strokeStyle = 'rgba(15, 23, 42, 0.58)';
-        ctx.lineWidth = 3.6;
-        ctx.beginPath();
-        ctx.moveTo(aimPos.x, aimPos.y);
-        ctx.lineTo(snap.x, snap.y);
-        ctx.stroke();
-
-        ctx.strokeStyle = lockAccent;
-        ctx.lineWidth = 2.0;
-        ctx.beginPath();
-        ctx.moveTo(aimPos.x, aimPos.y);
-        ctx.lineTo(snap.x, snap.y);
-        ctx.stroke();
-      }
-
-      // Lifted aim crosshair reticle (clear of fingertip occlusion)
-      ctx.strokeStyle = 'rgba(15, 23, 42, 0.72)';
-      ctx.lineWidth = 3.4;
+      ctx.fillStyle = 'rgba(15, 23, 42, 0.45)';
       ctx.beginPath();
-      ctx.arc(aimPos.x, aimPos.y, 7.8, 0, Math.PI * 2);
-      ctx.stroke();
+      ctx.arc(aimPos.x, aimPos.y, 4.4, 0, Math.PI * 2);
+      ctx.fill();
 
-      ctx.strokeStyle = aimColor;
-      ctx.lineWidth = 1.9;
+      ctx.fillStyle = 'rgba(254, 243, 199, 0.9)';
       ctx.beginPath();
-      ctx.arc(aimPos.x, aimPos.y, 7.8, 0, Math.PI * 2);
-      ctx.stroke();
-
-      ctx.fillStyle = '#F8FAFC';
-      ctx.beginPath();
-      ctx.arc(aimPos.x, aimPos.y, 2.3, 0, Math.PI * 2);
+      ctx.arc(aimPos.x, aimPos.y, 2.6, 0, Math.PI * 2);
       ctx.fill();
     }
 
+    // Clean, minimal hold-hugging ring when magnetically snapped (NO green square box, NO badge clutter)
     if (snap && (showHoldHints || isTouchAiming)) {
-      const pulse = 1 + Math.sin(timeSec * 8.5) * 0.065;
-      const ringR = (snap.radius + (isTouchAiming ? 10 : 8)) * pulse;
+      const pulse = 1 + Math.sin(timeSec * 6.5) * 0.04;
+      const ringR = (snap.radius + 4.5) * pulse;
 
-      if (isTouchAiming) {
-        // High-contrast Cairn Ligne Claire corner-bracket magnetic lock reticle + luminous lock halo
-        const boxHalf = ringR + 2.5;
-        const armLen = Math.max(6.5, Math.min(11, boxHalf * 0.44));
+      // Subtle dark halo for contrast against bright snow/granite
+      ctx.strokeStyle = 'rgba(15, 23, 42, 0.45)';
+      ctx.lineWidth = 3.4;
+      ctx.beginPath();
+      ctx.arc(snap.x, snap.y, ringR, 0, Math.PI * 2);
+      ctx.stroke();
 
-        // Soft inner highlight fill + crisp inner ring
-        ctx.fillStyle = showHoldHints
-          ? activeLimbDrag.canGrab
-            ? 'rgba(52, 211, 153, 0.22)'
-            : 'rgba(239, 68, 68, 0.22)'
-          : 'rgba(245, 158, 11, 0.22)';
-        ctx.beginPath();
-        ctx.arc(snap.x, snap.y, snap.radius + 6.5, 0, Math.PI * 2);
-        ctx.fill();
-
-        ctx.strokeStyle = lockAccent;
-        ctx.lineWidth = 1.6;
-        ctx.beginPath();
-        ctx.arc(snap.x, snap.y, snap.radius + 5.5, 0, Math.PI * 2);
-        ctx.stroke();
-
-        const drawCornerBrackets = (strokeColor: string, lw: number) => {
-          ctx.strokeStyle = strokeColor;
-          ctx.lineWidth = lw;
-          ctx.lineCap = 'square';
-          ctx.beginPath();
-          // Top-left
-          ctx.moveTo(snap.x - boxHalf, snap.y - boxHalf + armLen);
-          ctx.lineTo(snap.x - boxHalf, snap.y - boxHalf);
-          ctx.lineTo(snap.x - boxHalf + armLen, snap.y - boxHalf);
-          // Top-right
-          ctx.moveTo(snap.x + boxHalf - armLen, snap.y - boxHalf);
-          ctx.lineTo(snap.x + boxHalf, snap.y - boxHalf);
-          ctx.lineTo(snap.x + boxHalf, snap.y - boxHalf + armLen);
-          // Bottom-right
-          ctx.moveTo(snap.x + boxHalf, snap.y + boxHalf - armLen);
-          ctx.lineTo(snap.x + boxHalf, snap.y + boxHalf);
-          ctx.lineTo(snap.x + boxHalf - armLen, snap.y + boxHalf);
-          // Bottom-left
-          ctx.moveTo(snap.x - boxHalf + armLen, snap.y + boxHalf);
-          ctx.lineTo(snap.x - boxHalf, snap.y + boxHalf);
-          ctx.lineTo(snap.x - boxHalf, snap.y + boxHalf - armLen);
-          ctx.stroke();
-        };
-
-        // Ink outline + crisp foreground brackets
-        drawCornerBrackets('rgba(15, 23, 42, 0.82)', 4.4);
-        drawCornerBrackets(lockAccent, 2.4);
-
-        // Non-hue reachability badge on beginner/intro tiers
-        if (showHoldHints) {
-          const bx = snap.x + boxHalf + 2;
-          const by = snap.y - boxHalf - 2;
-          ctx.fillStyle = '#0F172A';
-          ctx.strokeStyle = lockAccent;
-          ctx.lineWidth = 1.6;
-          ctx.beginPath();
-          ctx.arc(bx, by, 6.2, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.stroke();
-
-          ctx.strokeStyle = lockAccent;
-          ctx.lineWidth = 1.8;
-          ctx.lineCap = 'round';
-          ctx.beginPath();
-          if (activeLimbDrag.canGrab) {
-            ctx.moveTo(bx - 2.6, by + 0.2);
-            ctx.lineTo(bx - 0.6, by + 2.2);
-            ctx.lineTo(bx + 2.8, by - 2.2);
-          } else {
-            ctx.moveTo(bx - 2.2, by - 2.2);
-            ctx.lineTo(bx + 2.2, by + 2.2);
-            ctx.moveTo(bx + 2.2, by - 2.2);
-            ctx.lineTo(bx - 2.2, by + 2.2);
-          }
-          ctx.stroke();
-        }
-      } else {
-        // Desktop hover/drag adsorption ring (unchanged)
-        ctx.strokeStyle = activeLimbDrag.canGrab ? '#34D399' : '#EF4444';
-        ctx.lineWidth = 2.8;
-        ctx.beginPath();
-        ctx.arc(snap.x, snap.y, ringR, 0, Math.PI * 2);
-        ctx.stroke();
-      }
-
-      // Predicted load intensity arc when hold can be grabbed (Beginner/Intro tiers only)
-      if (showHoldHints && activeLimbDrag.canGrab && activeLimbDrag.estimatedLoad !== undefined) {
-        const loadRatio = Math.max(0.12, Math.min(1, activeLimbDrag.estimatedLoad / 1.35));
-        const loadColor =
-          loadRatio < 0.55 ? '#10B981' : loadRatio < 0.8 ? '#F59E0B' : '#F97316';
-        ctx.strokeStyle = loadColor;
-        ctx.lineWidth = 3.2;
-        ctx.lineCap = 'round';
-        ctx.beginPath();
-        ctx.arc(
-          snap.x,
-          snap.y,
-          ringR + (isTouchAiming ? 6 : 4.5),
-          -Math.PI / 2,
-          -Math.PI / 2 + Math.PI * 2 * loadRatio
-        );
-        ctx.stroke();
-      }
-    } else if (!snap && activeLimbDrag.hasMovedOut && activeLimbDrag.originHoldId !== null) {
-      // Release cue in open air (only when detaching a previously anchored limb)
-      const badgeAnchor =
-        isTouchAiming && activeLimbDrag.aimWorldPos ? activeLimbDrag.aimWorldPos : dragLimb.pos;
-      const badgeY = isTouchAiming ? badgeAnchor.y - 22 : dragLimb.pos.y - 22;
-      ctx.fillStyle = 'rgba(20, 24, 32, 0.85)';
-      ctx.strokeStyle = 'rgba(248, 250, 252, 0.45)';
-      ctx.lineWidth = 1.2;
+      // Crisp thin ivory-amber lock ring tightly hugging the rock hold
+      ctx.strokeStyle = lockAccent;
+      ctx.lineWidth = 1.9;
+      ctx.beginPath();
+      ctx.arc(snap.x, snap.y, ringR, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (
+      !isTouchAiming &&
+      !snap &&
+      activeLimbDrag.hasMovedOut &&
+      activeLimbDrag.originHoldId !== null
+    ) {
+      // Desktop mouse release cue in open air (on mobile touch, blank release safely snaps back to origin hold)
+      const badgeAnchor = dragLimb.pos;
+      const badgeY = dragLimb.pos.y - 22;
+      ctx.fillStyle = 'rgba(20, 24, 32, 0.82)';
+      ctx.strokeStyle = 'rgba(248, 250, 252, 0.36)';
+      ctx.lineWidth = 1.1;
       ctx.beginPath();
       ctx.roundRect(badgeAnchor.x - 24, badgeY - 8, 48, 16, 4);
       ctx.fill();
@@ -4623,33 +4554,10 @@ function drawClimber(
 
     for (const item of limbList) {
       const limb = climber.limbs[item.id];
-      const handleNode = activeHandles?.limbs[item.id] ?? null;
-      const isOffset = Boolean(handleNode?.isOffset && !limb.isDragging);
-      const isOverlapped = Boolean(handleNode?.overlapped && !limb.isDragging);
-      const ringPos = isOffset && handleNode ? handleNode.handle : item.pos;
+      const ringPos = item.pos;
       const isLocked = lockedLimb === item.id;
       const isSuggested = hover?.suggestedLimb === item.id && hover.hold !== null;
       const hasStrainWarning = limb.strain > 0.25;
-
-      // Subtle dashed tether connecting fanned-out handle ring back to exact physical hold contact
-      if (isOffset) {
-        ctx.save();
-        ctx.strokeStyle = isLocked
-          ? 'rgba(245, 158, 11, 0.85)'
-          : 'rgba(248, 250, 252, 0.55)';
-        ctx.lineWidth = isLocked ? 1.5 : 1.1;
-        ctx.setLineDash([2.5, 2.5]);
-        ctx.beginPath();
-        ctx.moveTo(item.pos.x, item.pos.y);
-        ctx.lineTo(ringPos.x, ringPos.y);
-        ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.fillStyle = isLocked ? '#F59E0B' : 'rgba(248, 250, 252, 0.82)';
-        ctx.beginPath();
-        ctx.arc(item.pos.x, item.pos.y, 2.4, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
-      }
 
       if (hasStrainWarning) {
         const strainNorm = Math.max(0, Math.min(1, (limb.strain - 0.25) / 0.75));
@@ -4668,51 +4576,21 @@ function drawClimber(
 
       if (isLocked || isSuggested) {
         ctx.save();
-        if (isOffset) {
-          ctx.fillStyle = 'rgba(20, 24, 32, 0.62)';
-          ctx.beginPath();
-          ctx.arc(ringPos.x, ringPos.y, isLocked ? 12 : 10, 0, Math.PI * 2);
-          ctx.fill();
-        }
         ctx.strokeStyle = isLocked ? '#F59E0B' : 'rgba(245, 158, 11, 0.85)';
-        ctx.lineWidth = isLocked ? 2.6 : 1.8;
+        ctx.lineWidth = isLocked ? 2.4 : 1.7;
         ctx.beginPath();
-        ctx.arc(ringPos.x, ringPos.y, isLocked ? 12 : 10, 0, Math.PI * 2);
+        ctx.arc(ringPos.x, ringPos.y, isLocked ? 11.5 : 9.8, 0, Math.PI * 2);
         ctx.stroke();
         ctx.restore();
       } else if (!hasStrainWarning && phase === 'PLAYING' && !climber.isFalling) {
         const isFree = limb.holdId === null;
         const freePulse = isFree ? Math.sin(timeSec * 4.4 + LIMB_PHASE_OFFSET[item.id]) * 1.1 : 0;
         ctx.save();
-        if (isOffset) {
-          ctx.fillStyle = 'rgba(20, 24, 32, 0.56)';
-          ctx.beginPath();
-          ctx.arc(ringPos.x, ringPos.y, 10, 0, Math.PI * 2);
-          ctx.fill();
-        }
-        ctx.strokeStyle = isFree
-          ? 'rgba(56, 189, 248, 0.82)'
-          : isOffset
-            ? 'rgba(248, 250, 252, 0.72)'
-            : 'rgba(248, 250, 252, 0.34)';
-        ctx.lineWidth = isFree ? 1.65 : isOffset ? 1.55 : 1.25;
+        ctx.strokeStyle = isFree ? 'rgba(56, 189, 248, 0.82)' : 'rgba(248, 250, 252, 0.34)';
+        ctx.lineWidth = isFree ? 1.65 : 1.25;
         ctx.beginPath();
-        ctx.arc(ringPos.x, ringPos.y, (isFree ? 9.2 : isOffset ? 10 : 8.5) + freePulse, 0, Math.PI * 2);
+        ctx.arc(ringPos.x, ringPos.y, (isFree ? 9.2 : 8.5) + freePulse, 0, Math.PI * 2);
         ctx.stroke();
-        ctx.restore();
-      }
-
-      // Ultra-minimal limb badge ONLY when limbs are fanned out/overlapped so players instantly tell them apart
-      if (isOffset || (isOverlapped && isLocked)) {
-        const shortTag = CONTROL_NODE_LABELS[item.id];
-        ctx.save();
-        ctx.font = '700 8px "Plus Jakarta Sans", sans-serif';
-        ctx.textAlign = 'center';
-        ctx.textBaseline = 'middle';
-        ctx.fillStyle = isLocked ? '#FEF3C7' : '#F8FAFC';
-        ctx.shadowColor = 'rgba(15, 23, 42, 0.9)';
-        ctx.shadowBlur = 3;
-        ctx.fillText(shortTag, ringPos.x, ringPos.y);
         ctx.restore();
       }
     }

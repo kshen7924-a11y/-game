@@ -1,3 +1,4 @@
+import { soundEngine } from '../game/audio';
 import { ControlNodeId, CONTROL_NODE_LABELS } from '../game/controlHandles';
 import { ClimbingEngine } from '../game/engine/ClimbingEngine';
 import {
@@ -19,11 +20,23 @@ import {
   SummitSequenceStage,
   TutorialState,
 } from '../game/types';
-import { PlatformViewportMetrics } from '../platform/runtime';
+import {
+  getImageLikeHeight,
+  getImageLikeWidth,
+  getPlatformAdapter,
+  PlatformViewportMetrics,
+  traceSafeRoundRect,
+} from '../platform/runtime';
 import { AssetRegistry } from '../visual/AssetRegistry';
 import {
+  INITIAL_BOOT_LOAD_STATE,
+  isRouteClimbAssetsReady,
+  PreloadProgressState,
+  preloadRouteClimbAssets,
+} from '../visual/artPreloader';
+import {
   getWeChatUiImage,
-  hydrateWeChatRouteArt,
+  hydrateWeChatCharacterArt,
   hydrateWeChatSummitArt,
 } from './wxAssetLoader';
 import { promptWeChatNickname, triggerWeChatShare } from './wxRuntime';
@@ -38,7 +51,6 @@ import {
 } from './wxVectorArt';
 
 type HubTab = 'routes' | 'gear' | 'character' | 'badges';
-type TierFilter = 'all' | 'entry' | 'mid' | 'master';
 
 interface HitRect {
   id: string;
@@ -69,15 +81,10 @@ const SKY = '#0369A1';
 const CRIMSON = '#B91C1C';
 const SLATE_TEXT = '#475569';
 const SLATE_MUTED = '#64748B';
-const FONT_FAMILY = '-apple-system, "PingFang SC", "Helvetica Neue", sans-serif';
-const MONO_FAMILY = '"Menlo", "SF Mono", "PingFang SC", monospace';
-
-const TIER_FILTERS: { id: TierFilter; label: string }[] = [
-  { id: 'all', label: '全部' },
-  { id: 'entry', label: '启蒙·初级' },
-  { id: 'mid', label: '中级·高级' },
-  { id: 'master', label: '大师绝巅' },
-];
+// WeChat native Canvas 2D fails to parse quoted multi-font CSS stacks & fractional px sizes,
+// silently reverting to default 10px sans-serif and causing clipping/overflow.
+const FONT_FAMILY = 'sans-serif';
+const MONO_FAMILY = 'monospace';
 
 const RANDOM_NAMES: Record<ClimberGender, string[]> = {
   male: ['林风', '陆沉', '顾川', '程远', '纪珩', '孤影'],
@@ -134,13 +141,6 @@ const RATING_BADGE_COLORS: Record<OverallRatingGrade, { bg: string; fg: string; 
 
 const LIMB_STRAIN_ELEVATED = 0.52;
 const LIMB_STRAIN_CRITICAL = 0.65;
-
-function matchesTierFilter(route: RouteConfig, filter: TierFilter): boolean {
-  if (filter === 'all') return true;
-  if (filter === 'entry') return route.tier <= 4;
-  if (filter === 'mid') return route.tier >= 5 && route.tier <= 8;
-  return route.tier >= 9;
-}
 
 function formatDailyDisplayName(route: RouteConfig): string {
   if (!route.isDailyChallenge) return route.name;
@@ -338,7 +338,7 @@ function measureWrappedLines(
     const test = line + ch;
     if (ctx.measureText(test).width > maxWidth && line.length > 0) {
       if (lines.length + 1 >= maxLines) {
-        lines.push(line.slice(0, Math.max(0, line.length - 1)) + '…');
+        lines.push(Array.from(line).slice(0, -1).join('') + '…');
         return lines;
       }
       lines.push(line);
@@ -379,9 +379,31 @@ function truncateText(ctx: CanvasRenderingContext2D, text: string, maxWidth: num
   return out + '…';
 }
 
+/**
+ * Draws crisp shadowed text without `ctx.shadowBlur` (which causes black halos and
+ * severe frame drops on WeChat native Canvas 2D).
+ */
+function drawShadowedText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  fillColor: string,
+  shadowColor = 'rgba(0, 0, 0, 0.88)'
+): void {
+  ctx.fillStyle = shadowColor;
+  ctx.fillText(text, x + 1, y + 1.5);
+  ctx.fillStyle = fillColor;
+  ctx.fillText(text, x, y);
+}
+
 export class WxCanvasUI {
+  private splashDismissed = false;
+  private splashExitStartMs: number | null = null;
+  private bootLoadState: PreloadProgressState = { ...INITIAL_BOOT_LOAD_STATE };
+  private routeLoadGate: { route: RouteConfig; state: PreloadProgressState } | null = null;
+  private routeLoadToken = 0;
   private activeTab: HubTab = 'routes';
-  private tierFilter: TierFilter = 'all';
   private detailRoute: RouteConfig | null = null;
   private summitHideCard = false;
 
@@ -396,7 +418,38 @@ export class WxCanvasUI {
   private scrollMoved = false;
 
   private hitRects: HitRect[] = [];
+  private dockHitTargets: {
+    id: string;
+    kind: 'node' | 'pelvisQuick' | 'release';
+    nodeId?: ControlNodeId;
+    limbId?: LimbId;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+  }[] = [];
   private uiOwnedPointerId: number | null = null;
+  private dockPressState: {
+    pointerId: number;
+    kind: 'node' | 'pelvisQuick';
+    nodeId: ControlNodeId;
+    startX: number;
+    startY: number;
+    started: boolean;
+  } | null = null;
+  private floatingReleasePress: {
+    pointerId: number;
+    limbId: LimbId;
+    startX: number;
+    startY: number;
+    cancelled: boolean;
+  } | null = null;
+
+  // Stamina recovery one-shot edge flash tracker (1:1 GameHUD.tsx)
+  private lastStaminaRecovered = 0;
+  private lastRecoveryFlashMs = 0;
+  private wasRecoveringStamina = false;
+  private recoveryFlashUntilMs = 0;
 
   // Summit ceremony timing & 550ms anti-accidental-tap lock (1:1 with SummitOverlay.tsx)
   private trackedSummitStage: SummitSequenceStage | null = null;
@@ -409,13 +462,52 @@ export class WxCanvasUI {
     this.badgeById = new Map(BADGES.map((b) => [b.id, b]));
   }
 
+  public setBootLoadState(state: PreloadProgressState): void {
+    this.bootLoadState = state;
+  }
+
+  public getBootLoadState(): PreloadProgressState {
+    return this.bootLoadState;
+  }
+
+  public isRouteLoading(): boolean {
+    return this.routeLoadGate !== null;
+  }
+
   public startRouteWithArt(engine: ClimbingEngine, route: RouteConfig): void {
     this.detailRoute = null;
     this.summitHideCard = false;
     this.modalScroll.y = 0;
     this.modalScroll.velocity = 0;
-    engine.startRoute(route);
-    void hydrateWeChatRouteArt(route);
+
+    if (isRouteClimbAssetsReady(route, engine.selectedSkin, engine.climberGender)) {
+      this.routeLoadToken += 1;
+      this.routeLoadGate = null;
+      engine.startRoute(route);
+      return;
+    }
+
+    const token = this.routeLoadToken + 1;
+    this.routeLoadToken = token;
+    this.routeLoadGate = {
+      route,
+      state: {
+        progress: 6,
+        stageLabel: `正在下载「${route.name}」岩壁与气象分包…`,
+        ready: false,
+        loadedCount: 0,
+        totalCount: 0,
+      },
+    };
+
+    void preloadRouteClimbAssets(route, engine.selectedSkin, engine.climberGender, (st) => {
+      if (this.routeLoadToken !== token) return;
+      this.routeLoadGate = { route, state: st };
+    }).then(() => {
+      if (this.routeLoadToken !== token) return;
+      this.routeLoadGate = null;
+      engine.startRoute(route);
+    });
   }
 
   private openRouteDetail(engine: ClimbingEngine, route: RouteConfig): void {
@@ -443,6 +535,28 @@ export class WxCanvasUI {
     y: number,
     nowMs = Date.now()
   ): boolean {
+    // -1. Stage 2 Pre-Climb Route Asset Gate: block stray clicks while biome/character/props/VFX decode
+    if (this.routeLoadGate !== null) {
+      this.uiOwnedPointerId = pointerId;
+      return true;
+    }
+
+    // 0. Alpine Panorama Splash Screen ("开启攀登之旅"): gate entry until Stage 1 boot preload reaches 100%
+    if (engine.phase === 'TITLE_MENU' && !this.splashDismissed) {
+      if (!this.bootLoadState.ready) {
+        this.uiOwnedPointerId = pointerId;
+        return true;
+      }
+      if (this.splashExitStartMs === null) {
+        this.splashExitStartMs = nowMs;
+        soundEngine.init();
+        soundEngine.playGrab('jug');
+        getPlatformAdapter().vibrate(10, 'low');
+      }
+      this.uiOwnedPointerId = pointerId;
+      return true;
+    }
+
     // 1. Intro Stillness: allow skip after 0.55s breath (1:1 with IntroStillnessOverlay.tsx)
     if (engine.phase === 'PLAYING' && engine.introActive) {
       if (engine.introElapsedSec >= 0.55) {
@@ -500,6 +614,39 @@ export class WxCanvasUI {
       return true;
     }
 
+    // 4.5. Interactive press-and-slide-out bottom semicircular dock / CoM toggle / floating release
+    if (engine.phase === 'PLAYING' && !engine.introActive) {
+      for (let i = this.dockHitTargets.length - 1; i >= 0; i--) {
+        const dt = this.dockHitTargets[i];
+        if (x >= dt.x && x <= dt.x + dt.w && y >= dt.y && y <= dt.y + dt.h) {
+          if ((dt.kind === 'node' || dt.kind === 'pelvisQuick') && dt.nodeId) {
+            this.dockPressState = {
+              pointerId,
+              kind: dt.kind,
+              nodeId: dt.nodeId,
+              startX: x,
+              startY: y,
+              started: false,
+            };
+            this.uiOwnedPointerId = pointerId;
+            return true;
+          }
+          if (dt.kind === 'release' && dt.limbId) {
+            getPlatformAdapter().vibrate(14, 'medium');
+            this.floatingReleasePress = {
+              pointerId,
+              limbId: dt.limbId,
+              startX: x,
+              startY: y,
+              cancelled: false,
+            };
+            this.uiOwnedPointerId = pointerId;
+            return true;
+          }
+        }
+      }
+    }
+
     // 5. Direct UI button hit-test (reverse order so topmost wins)
     for (let i = this.hitRects.length - 1; i >= 0; i--) {
       const btn = this.hitRects[i];
@@ -531,11 +678,36 @@ export class WxCanvasUI {
   }
 
   public handleTouchMove(
-    _engine: ClimbingEngine,
+    engine: ClimbingEngine,
     pointerId: number,
-    _x: number,
+    x: number,
     y: number
   ): boolean {
+    if (this.dockPressState && this.dockPressState.pointerId === pointerId) {
+      const st = this.dockPressState;
+      const dx = x - st.startX;
+      const dy = y - st.startY;
+      const dist = Math.hypot(dx, dy);
+      if (!st.started) {
+        const thresholdCrossed =
+          st.kind === 'pelvisQuick' ? dist > 12 : st.startY - y > 14 || dist > 20;
+        if (thresholdCrossed) {
+          st.started = true;
+          engine.startDockNodeDrag(st.nodeId, pointerId, st.startX, st.startY);
+          engine.moveDockNodeDrag(pointerId, x, y);
+        }
+      } else {
+        engine.moveDockNodeDrag(pointerId, x, y);
+      }
+      return true;
+    }
+    if (this.floatingReleasePress && this.floatingReleasePress.pointerId === pointerId) {
+      const fr = this.floatingReleasePress;
+      if (Math.hypot(x - fr.startX, y - fr.startY) > 34) {
+        fr.cancelled = true;
+      }
+      return true;
+    }
     if (this.scrollDragPointerId === pointerId && this.activeScrollTarget) {
       const dy = y - this.scrollLastY;
       this.scrollLastY = y;
@@ -555,11 +727,31 @@ export class WxCanvasUI {
   }
 
   public handleTouchEnd(
-    _engine: ClimbingEngine,
+    engine: ClimbingEngine,
     pointerId: number,
     x: number,
     y: number
   ): boolean {
+    if (this.dockPressState && this.dockPressState.pointerId === pointerId) {
+      const st = this.dockPressState;
+      this.dockPressState = null;
+      this.uiOwnedPointerId = null;
+      if (st.started) {
+        engine.endDockNodeDrag(pointerId, x, y, false);
+      } else {
+        engine.selectControlNode(st.nodeId);
+      }
+      return true;
+    }
+    if (this.floatingReleasePress && this.floatingReleasePress.pointerId === pointerId) {
+      const fr = this.floatingReleasePress;
+      this.floatingReleasePress = null;
+      this.uiOwnedPointerId = null;
+      if (!fr.cancelled) {
+        engine.releaseLimb(fr.limbId);
+      }
+      return true;
+    }
     if (this.scrollDragPointerId === pointerId) {
       const wasDrag = this.scrollMoved;
       this.scrollDragPointerId = null;
@@ -584,7 +776,21 @@ export class WxCanvasUI {
     return false;
   }
 
-  public handleTouchCancel(pointerId: number): boolean {
+  public handleTouchCancel(engine: ClimbingEngine, pointerId: number): boolean {
+    if (this.dockPressState && this.dockPressState.pointerId === pointerId) {
+      const st = this.dockPressState;
+      this.dockPressState = null;
+      this.uiOwnedPointerId = null;
+      if (st.started) {
+        engine.endDockNodeDrag(pointerId, st.startX, st.startY, true);
+      }
+      return true;
+    }
+    if (this.floatingReleasePress && this.floatingReleasePress.pointerId === pointerId) {
+      this.floatingReleasePress = null;
+      this.uiOwnedPointerId = null;
+      return true;
+    }
     if (this.scrollDragPointerId === pointerId) {
       this.scrollDragPointerId = null;
       this.activeScrollTarget = null;
@@ -604,6 +810,8 @@ export class WxCanvasUI {
     this.activeScrollTarget = null;
     this.scrollMoved = false;
     this.uiOwnedPointerId = null;
+    this.dockPressState = null;
+    this.floatingReleasePress = null;
     this.mainScroll.velocity = 0;
     this.modalScroll.velocity = 0;
   }
@@ -623,6 +831,7 @@ export class WxCanvasUI {
     nowMs: number
   ): void {
     this.hitRects = [];
+    this.dockHitTargets = [];
     this.mainScroll.rect = { x: 0, y: 0, w: 0, h: 0 };
     this.modalScroll.rect = { x: 0, y: 0, w: 0, h: 0 };
 
@@ -653,9 +862,32 @@ export class WxCanvasUI {
     ctx.textBaseline = 'middle';
 
     if (engine.phase === 'TITLE_MENU') {
-      this.renderTitleHub(ctx, engine, viewport);
-      if (this.detailRoute) {
-        this.renderRouteDetailModal(ctx, engine, this.detailRoute, viewport);
+      if (!this.splashDismissed) {
+        let splashAlpha = 1;
+        if (this.splashExitStartMs !== null) {
+          const exitT = Math.min(1, Math.max(0, (nowMs - this.splashExitStartMs) / 260));
+          splashAlpha = 1 - exitT;
+          if (exitT >= 1) {
+            this.splashDismissed = true;
+            this.splashExitStartMs = null;
+          }
+        }
+        if (this.splashDismissed) {
+          this.renderTitleHub(ctx, engine, viewport);
+        } else {
+          if (splashAlpha < 1) {
+            this.renderTitleHub(ctx, engine, viewport);
+          }
+          ctx.save();
+          ctx.globalAlpha = splashAlpha;
+          this.renderSplashScreen(ctx, viewport, nowMs);
+          ctx.restore();
+        }
+      } else {
+        this.renderTitleHub(ctx, engine, viewport);
+        if (this.detailRoute) {
+          this.renderRouteDetailModal(ctx, engine, this.detailRoute, viewport);
+        }
       }
     } else if (engine.phase === 'PLAYING') {
       if (engine.introActive) {
@@ -667,6 +899,10 @@ export class WxCanvasUI {
       this.renderSummitCeremony(ctx, engine, viewport, nowMs);
     } else if (engine.phase === 'FALLEN') {
       this.renderFallenReviewModal(ctx, engine, viewport);
+    }
+
+    if (this.routeLoadGate !== null) {
+      this.renderRouteLoadingGate(ctx, this.routeLoadGate.route, this.routeLoadGate.state, viewport);
     }
 
     ctx.restore();
@@ -709,6 +945,280 @@ export class WxCanvasUI {
     ctx.fillStyle = 'rgba(20, 24, 32, 0.42)';
     ctx.fillRect(trackX, thumbY, 3, thumbH);
     ctx.restore();
+  }
+
+  // ==================== 0. ALPINE PANORAMA SPLASH SCREEN (1:1 SplashOverlay.tsx) ====================
+
+  private renderSplashScreen(
+    ctx: CanvasRenderingContext2D,
+    vp: PlatformViewportMetrics,
+    nowMs: number
+  ): void {
+    const w = vp.width;
+    const h = vp.height;
+
+    // 1. Deep alpine twilight gradient fallback (prevents any blank flash before subpackage poster decodes)
+    const baseGrad = ctx.createLinearGradient(0, 0, 0, h);
+    baseGrad.addColorStop(0, '#0b1c2e');
+    baseGrad.addColorStop(0.52, '#14273b');
+    baseGrad.addColorStop(1, '#0b1119');
+    ctx.fillStyle = baseGrad;
+    ctx.fillRect(0, 0, w, h);
+
+    // 2. High-resolution alpine snow-mountain panorama poster (inset 3% crop removes vintage print edge)
+    const posterUrl =
+      AssetRegistry.getUiAssetPath('splashPoster') ||
+      AssetRegistry.getWideEndingPath('glacial', 'master-2');
+    const posterImg = getWeChatUiImage(posterUrl);
+    if (posterImg) {
+      const iw = getImageLikeWidth(posterImg);
+      const ih = getImageLikeHeight(posterImg);
+      if (iw > 0 && ih > 0) {
+        const trimX = iw * 0.032;
+        const trimY = ih * 0.025;
+        const srcW = iw - trimX * 2;
+        const srcH = ih - trimY * 2;
+        const scale = Math.max(w / srcW, h / srcH);
+        const drawW = srcW * scale;
+        const drawH = srcH * scale;
+        const dx = (w - drawW) * 0.5;
+        const dy = (h - drawH) * 0.4;
+        ctx.drawImage(
+          posterImg as unknown as CanvasImageSource,
+          trimX,
+          trimY,
+          srcW,
+          srcH,
+          dx,
+          dy,
+          drawW,
+          drawH
+        );
+      }
+    }
+
+    // 3. Measured atmospheric contrast scrims (keep summit peak bright while guaranteeing >= 7:1 text contrast)
+    const topScrim = ctx.createLinearGradient(0, 0, 0, h * 0.38);
+    topScrim.addColorStop(0, 'rgba(7, 17, 29, 0.80)');
+    topScrim.addColorStop(0.65, 'rgba(7, 17, 29, 0.28)');
+    topScrim.addColorStop(1, 'rgba(7, 17, 29, 0)');
+    ctx.fillStyle = topScrim;
+    ctx.fillRect(0, 0, w, h * 0.38);
+
+    const botScrim = ctx.createLinearGradient(0, h * 0.54, 0, h);
+    botScrim.addColorStop(0, 'rgba(7, 11, 18, 0)');
+    botScrim.addColorStop(0.5, 'rgba(11, 18, 28, 0.68)');
+    botScrim.addColorStop(1, 'rgba(7, 11, 18, 0.94)');
+    ctx.fillStyle = botScrim;
+    ctx.fillRect(0, h * 0.54, w, h * 0.46);
+
+    // 4. Top Editorial Identity (clears WeChat capsule button cleanly)
+    const topAnchorY = Math.max(vp.safeAreaTop + 26, vp.capsuleBottom + 18);
+    ctx.textAlign = 'center';
+    ctx.fillStyle = 'rgba(253, 230, 138, 0.88)';
+    ctx.font = `600 10px ${MONO_FAMILY}`;
+    ctx.fillText('ALPINE CLIMBING SIMULATOR', w * 0.5, topAnchorY);
+
+    const titleLogoImg = getWeChatUiImage(AssetRegistry.getUiAssetPath('titleLogo'));
+    if (titleLogoImg) {
+      drawContainImage(ctx, titleLogoImg, w * 0.14, topAnchorY + 12, w * 0.72, 42);
+    } else {
+      ctx.font = `800 30px ${FONT_FAMILY}`;
+      drawShadowedText(ctx, '野外攀岩模拟器', w * 0.5, topAnchorY + 34, '#FAF8F2', 'rgba(0,0,0,0.82)');
+    }
+
+    // Golden hairline divider
+    const divGrad = ctx.createLinearGradient(w * 0.5 - 32, 0, w * 0.5 + 32, 0);
+    divGrad.addColorStop(0, 'rgba(252, 211, 77, 0)');
+    divGrad.addColorStop(0.5, 'rgba(252, 211, 77, 0.88)');
+    divGrad.addColorStop(1, 'rgba(252, 211, 77, 0)');
+    ctx.fillStyle = divGrad;
+    ctx.fillRect(w * 0.5 - 32, topAnchorY + 58, 64, 1.5);
+
+    // 5. Bottom Focal Anchor: Stage 1 Preload Bar -> Unlocks "开启攀登之旅" once bootLoadState.ready === true
+    const bottomSafe = Math.max(vp.safeAreaBottom + 32, 44);
+    const subtitleY = h - bottomSafe;
+
+    if (this.bootLoadState.ready) {
+      const promptY = subtitleY - 38;
+      const mainCtaY = promptY - 46;
+
+      ctx.textAlign = 'center';
+      ctx.font = `800 28px ${FONT_FAMILY}`;
+      drawShadowedText(ctx, '开启攀登之旅', w * 0.5, mainCtaY, '#FAF8F2', 'rgba(0,0,0,0.88)');
+
+      // Crisp horizontal-bordered tap prompt band (zero rounded pill)
+      const bandW = Math.min(w - 48, 248);
+      const bandH = 38;
+      const bandX = (w - bandW) * 0.5;
+      const bandY = promptY - bandH * 0.5;
+      const breathAlpha = 0.78 + 0.22 * Math.sin(nowMs * 0.0042);
+
+      ctx.save();
+      ctx.fillStyle = 'rgba(12, 19, 29, 0.52)';
+      ctx.fillRect(bandX, bandY, bandW, bandH);
+      ctx.fillStyle = 'rgba(244, 241, 234, 0.36)';
+      ctx.fillRect(bandX, bandY, bandW, 1);
+      ctx.fillRect(bandX, bandY + bandH - 1, bandW, 1);
+
+      ctx.globalAlpha = breathAlpha;
+      ctx.font = `700 14px ${FONT_FAMILY}`;
+      ctx.fillStyle = '#FDE68A';
+      ctx.fillText('点击屏幕任意位置进入', w * 0.5 - 6, promptY + 0.5);
+      drawWxIcon(ctx, 'chevronRight', w * 0.5 + 84, promptY, 13, '#FCD34D');
+      ctx.restore();
+
+      ctx.textAlign = 'center';
+      ctx.font = `500 11px ${FONT_FAMILY}`;
+      ctx.fillStyle = 'rgba(244, 241, 234, 0.68)';
+      ctx.fillText('11 座真实经典岩壁 · 由易到难自由攀登', w * 0.5, subtitleY);
+    } else {
+      const pct = Math.max(0, Math.min(100, Math.round(this.bootLoadState.progress)));
+      const barW = Math.min(w - 56, 300);
+      const barX = (w - barW) * 0.5;
+      const barY = subtitleY - 34;
+      const barH = 8;
+
+      ctx.textAlign = 'left';
+      ctx.font = `600 12px ${FONT_FAMILY}`;
+      ctx.fillStyle = 'rgba(250, 248, 242, 0.92)';
+      ctx.fillText(
+        this.bootLoadState.stageLabel || '正在准备远征营地…',
+        barX,
+        barY - 14
+      );
+
+      ctx.textAlign = 'right';
+      ctx.font = `700 13px ${MONO_FAMILY}`;
+      ctx.fillStyle = '#FDE68A';
+      ctx.fillText(`${pct}%`, barX + barW, barY - 14);
+
+      // Architectural hairline loading bar (zero shadowBlur, zero pill capsule)
+      ctx.fillStyle = 'rgba(9, 15, 24, 0.80)';
+      ctx.fillRect(barX, barY, barW, barH);
+      ctx.strokeStyle = 'rgba(244, 241, 234, 0.28)';
+      ctx.lineWidth = 1;
+      ctx.strokeRect(barX + 0.5, barY + 0.5, barW - 1, barH - 1);
+
+      const innerW = Math.max(0, (barW - 4) * (pct / 100));
+      if (innerW > 0.5) {
+        const fillGrad = ctx.createLinearGradient(barX + 2, 0, barX + barW - 2, 0);
+        fillGrad.addColorStop(0, '#D97706');
+        fillGrad.addColorStop(0.65, '#F59E0B');
+        fillGrad.addColorStop(1, '#FDE68A');
+        ctx.fillStyle = fillGrad;
+        ctx.fillRect(barX + 2, barY + 2, innerW, barH - 4);
+      }
+
+      ctx.textAlign = 'center';
+      ctx.font = `500 10.5px ${FONT_FAMILY}`;
+      ctx.fillStyle = 'rgba(244, 241, 234, 0.60)';
+      ctx.fillText('正在完整预加载高画质山岳美术素材，确保首帧呈现完整画面', w * 0.5, subtitleY);
+    }
+  }
+
+  // ==================== 0B. STAGE 2 PRE-CLIMB ROUTE LOADING GATE (1:1 RouteLoadingOverlay.tsx) ====================
+
+  private renderRouteLoadingGate(
+    ctx: CanvasRenderingContext2D,
+    route: RouteConfig,
+    state: PreloadProgressState,
+    vp: PlatformViewportMetrics
+  ): void {
+    const w = vp.width;
+    const h = vp.height;
+    const pct = Math.max(0, Math.min(100, Math.round(state.progress)));
+
+    ctx.fillStyle = '#0a111a';
+    ctx.fillRect(0, 0, w, h);
+
+    const bgUrl =
+      AssetRegistry.getWideEndingPath(route.palette, route.id) ||
+      AssetRegistry.getUiAssetPath('splashPoster');
+    const bgImg = getWeChatUiImage(bgUrl);
+    if (bgImg) {
+      ctx.save();
+      ctx.globalAlpha = 0.42;
+      drawCoverImage(ctx, bgImg, 0, 0, w, h);
+      ctx.restore();
+    }
+
+    const scrim = ctx.createLinearGradient(0, 0, 0, h);
+    scrim.addColorStop(0, 'rgba(8, 13, 20, 0.84)');
+    scrim.addColorStop(0.5, 'rgba(11, 19, 29, 0.78)');
+    scrim.addColorStop(1, 'rgba(7, 11, 17, 0.95)');
+    ctx.fillStyle = scrim;
+    ctx.fillRect(0, 0, w, h);
+
+    const cardW = Math.min(w - 40, 328);
+    const cardH = 166;
+    const cardX = (w - cardW) * 0.5;
+    const cardY = Math.max(vp.capsuleBottom + 24, (h - cardH) * 0.5);
+
+    ctx.fillStyle = 'rgba(12, 19, 29, 0.74)';
+    ctx.fillRect(cardX, cardY, cardW, cardH);
+    ctx.fillStyle = 'rgba(244, 241, 234, 0.25)';
+    ctx.fillRect(cardX, cardY, cardW, 1);
+    ctx.fillRect(cardX, cardY + cardH - 1, cardW, 1);
+
+    const padX = 18;
+    ctx.textAlign = 'left';
+    ctx.font = `700 11px ${MONO_FAMILY}`;
+    ctx.fillStyle = 'rgba(253, 230, 138, 0.88)';
+    ctx.fillText(route.grade, cardX + padX, cardY + 24);
+
+    ctx.textAlign = 'right';
+    ctx.font = `500 11px ${FONT_FAMILY}`;
+    ctx.fillStyle = 'rgba(244, 241, 234, 0.72)';
+    ctx.fillText(route.location ?? '', cardX + cardW - padX, cardY + 24);
+
+    ctx.textAlign = 'left';
+    ctx.font = `800 22px ${FONT_FAMILY}`;
+    drawShadowedText(ctx, route.name, cardX + padX, cardY + 52, '#FAF8F2', 'rgba(0,0,0,0.8)');
+
+    ctx.font = `500 11.5px ${FONT_FAMILY}`;
+    ctx.fillStyle = 'rgba(244, 241, 234, 0.70)';
+    ctx.fillText(route.subtitle, cardX + padX, cardY + 76);
+
+    const barX = cardX + padX;
+    const barW = cardW - padX * 2;
+    const barY = cardY + 118;
+    const barH = 8;
+
+    ctx.textAlign = 'left';
+    ctx.font = `600 11.5px ${FONT_FAMILY}`;
+    ctx.fillStyle = 'rgba(250, 248, 242, 0.90)';
+    ctx.fillText(
+      state.stageLabel || `正在加载「${route.name}」岩壁资源…`,
+      barX,
+      barY - 14
+    );
+
+    ctx.textAlign = 'right';
+    ctx.font = `700 13px ${MONO_FAMILY}`;
+    ctx.fillStyle = '#FDE68A';
+    ctx.fillText(`${pct}%`, barX + barW, barY - 14);
+
+    ctx.fillStyle = 'rgba(7, 12, 19, 0.86)';
+    ctx.fillRect(barX, barY, barW, barH);
+    ctx.strokeStyle = 'rgba(244, 241, 234, 0.28)';
+    ctx.lineWidth = 1;
+    ctx.strokeRect(barX + 0.5, barY + 0.5, barW - 1, barH - 1);
+
+    const innerW = Math.max(0, (barW - 4) * (pct / 100));
+    if (innerW > 0.5) {
+      const fillGrad = ctx.createLinearGradient(barX + 2, 0, barX + barW - 2, 0);
+      fillGrad.addColorStop(0, '#D97706');
+      fillGrad.addColorStop(0.65, '#F59E0B');
+      fillGrad.addColorStop(1, '#FDE68A');
+      ctx.fillStyle = fillGrad;
+      ctx.fillRect(barX + 2, barY + 2, innerW, barH - 4);
+    }
+
+    ctx.textAlign = 'left';
+    ctx.font = `500 10.5px ${FONT_FAMILY}`;
+    ctx.fillStyle = 'rgba(244, 241, 234, 0.56)';
+    ctx.fillText('等待岩壁、岩点与气象素材完整解码后进入攀登', barX, cardY + 146);
   }
 
   // ==================== 1. 4-TAB EXPEDITION HUB (1:1 TitleOverlay.tsx) ====================
@@ -815,6 +1325,9 @@ export class WxCanvasUI {
             this.activeTab = tab.id;
             this.mainScroll.y = 0;
             this.mainScroll.velocity = 0;
+            if (tab.id === 'character') {
+              void hydrateWeChatCharacterArt();
+            }
           }
         });
       }
@@ -869,36 +1382,7 @@ export class WxCanvasUI {
     const isFreeSolo = !!activeLoadout.noProtection;
     const genderLabel = engine.climberGender === 'female' ? '女' : '男';
 
-    // 1. Tier Filter Bar (全部 / 启蒙·初级 / 中级·高级 / 大师绝巅)
-    const filterH = 34;
-    ctx.fillStyle = '#E7E2D6';
-    ctx.fillRect(x, curY, w, filterH);
-    const fGap = 3;
-    const fW = (w - 6 - fGap * 3) / 4;
-    TIER_FILTERS.forEach((f, idx) => {
-      const fx = x + 3 + idx * (fW + fGap);
-      const fy = curY + 3;
-      const fh = filterH - 6;
-      const active = this.tierFilter === f.id;
-      if (active) {
-        ctx.fillStyle = '#FFFFFF';
-        ctx.fillRect(fx, fy, fW, fh);
-      }
-      ctx.textAlign = 'center';
-      ctx.fillStyle = active ? INK : SLATE_TEXT;
-      ctx.font = `${active ? '700' : '500'} 11px ${FONT_FAMILY}`;
-      ctx.fillText(f.label, fx + fW * 0.5, fy + fh * 0.5 + 0.5);
-      if (!this.detailRoute) {
-        this.addClippedHit(`filter-${f.id}`, fx, fy, fW, fh, clipTop, clipBottom, () => {
-          this.tierFilter = f.id;
-          this.mainScroll.y = 0;
-          this.mainScroll.velocity = 0;
-        });
-      }
-    });
-    curY += filterH + 8;
-
-    // 2. Expedition Identity Quick Strip
+    // 1. Expedition Identity Quick Strip (no top tier filter bar — direct easy-to-hard waterfall)
     ctx.textAlign = 'left';
     ctx.fillStyle = SLATE_TEXT;
     ctx.font = `500 11px ${FONT_FAMILY}`;
@@ -922,9 +1406,12 @@ export class WxCanvasUI {
       this.addClippedHit('quick-char', x + w - 34, curY - 4, 36, 28, clipTop, clipBottom, () => {
         this.activeTab = 'character';
         this.mainScroll.y = 0;
+        void hydrateWeChatCharacterArt();
       });
     }
-    curY += 24;
+    ctx.fillStyle = 'rgba(20, 24, 32, 0.14)';
+    ctx.fillRect(x, curY + 22, w, 1);
+    curY += 30;
 
     // 3. Daily Challenge Single-Row Featured Card (opens Route Detail Modal)
     const daily = engine.dailyRoute;
@@ -990,10 +1477,10 @@ export class WxCanvasUI {
     }
     curY += dailyH + 10;
 
-    // 4. Filtered Real-World Alpine Route Rows (with 11 bespoke medallions)
-    const filtered = ROUTES.filter((r) => matchesTierFilter(r, this.tierFilter));
-    for (const route of filtered) {
-      const rowH = 78;
+    // 3. Single-Column Vertical Waterfall Ordered Strictly Easy -> Hard (Tier 1..11)
+    const orderedRoutes = [...ROUTES].sort((a, b) => a.tier - b.tier);
+    for (const route of orderedRoutes) {
+      const rowH = 84;
       if (curY + rowH >= clipTop - 16 && curY <= clipBottom + 16) {
         const isLastSelected = route.id === engine.selectedRouteId;
         const isDone = engine.completedRoutes.has(route.id);
@@ -1014,51 +1501,51 @@ export class WxCanvasUI {
         ctx.font = `700 11px ${MONO_FAMILY}`;
         ctx.fillText(String(route.tier).padStart(2, '0'), x + 16, curY + rowH * 0.5);
 
-        // Bespoke Route Medallion (42x42)
+        // Bespoke Route Medallion (46x46)
         if (routeBadge) {
-          drawRouteMedallionCanvas(ctx, routeBadge, x + 28, curY + 18, 42, {
+          drawRouteMedallionCanvas(ctx, routeBadge, x + 28, curY + 19, 46, {
             unlocked: isDone,
             bestStyle: style,
             isFreeSoloCleared: isSoloCleared,
           });
         }
 
-        // Route Identity & Metadata (Zero-Pill clean text separated by ·)
-        const textX = x + 78;
-        const maxTextW = w - 152;
+        // Route Identity & Metadata (Large clear title + Zero-Pill clean text separated by ·)
+        const textX = x + 82;
+        const maxTextW = w - 156;
         ctx.textAlign = 'left';
         ctx.fillStyle = INK;
-        ctx.font = `700 15px ${FONT_FAMILY}`;
-        ctx.fillText(truncateText(ctx, route.name, maxTextW), textX, curY + 23);
+        ctx.font = `700 16px ${FONT_FAMILY}`;
+        ctx.fillText(truncateText(ctx, route.name, maxTextW), textX, curY + 25);
 
-        ctx.font = `700 11px ${MONO_FAMILY}`;
+        ctx.font = `700 12px ${MONO_FAMILY}`;
         ctx.fillStyle = ORANGE;
         const gradeStr = route.grade;
-        ctx.fillText(gradeStr, textX, curY + 43);
+        ctx.fillText(gradeStr, textX, curY + 46);
         const gW = ctx.measureText(gradeStr).width;
         ctx.fillStyle = INK;
         ctx.font = `600 11px ${MONO_FAMILY}`;
         const meta1 = ` · ${route.heightM}m · ${route.tierLabel}`;
-        ctx.fillText(truncateText(ctx, meta1, Math.max(40, maxTextW - gW)), textX + gW, curY + 43);
+        ctx.fillText(truncateText(ctx, meta1, Math.max(40, maxTextW - gW)), textX + gW, curY + 46);
 
         // Line 3: Special system cues (路书读线 / 偶发气象事故 / 真实地点)
         ctx.font = `600 10px ${FONT_FAMILY}`;
         if (route.tier >= 9) {
           ctx.fillStyle = CRIMSON;
-          ctx.fillText('含路书读线 · 偶发气象事故', textX, curY + 61, maxTextW);
+          ctx.fillText(truncateText(ctx, '含路书读线 · 偶发气象事故', maxTextW), textX, curY + 65);
         } else if (route.tier >= 5) {
           ctx.fillStyle = SKY;
           ctx.fillText(
             truncateText(ctx, `含路书读线 · ${route.location ?? ''}`, maxTextW),
             textX,
-            curY + 61
+            curY + 65
           );
         } else {
           ctx.fillStyle = SLATE_MUTED;
           ctx.fillText(
             truncateText(ctx, route.location ?? route.subtitle, maxTextW),
             textX,
-            curY + 61
+            curY + 65
           );
         }
 
@@ -1093,7 +1580,7 @@ export class WxCanvasUI {
           });
         }
       }
-      curY += rowH + 8;
+      curY += rowH + 9;
     }
 
     return curY;
@@ -1928,7 +2415,7 @@ export class WxCanvasUI {
       ctx.textAlign = 'left';
       ctx.fillStyle = INK;
       ctx.font = `700 12px ${FONT_FAMILY}`;
-      ctx.fillText(`登顶纪念徽章 · ${detailBadge.title}`, cx + 10, cy + 17, cw - 90);
+      ctx.fillText(truncateText(ctx, `登顶纪念徽章 · ${detailBadge.title}`, cw - 90), cx + 10, cy + 17);
       ctx.fillStyle = SLATE_TEXT;
       ctx.font = `500 10px ${FONT_FAMILY}`;
       ctx.fillText(
@@ -2047,13 +2534,8 @@ export class WxCanvasUI {
 
     // Route Display Title
     ctx.fillStyle = '#F6F3EC';
-    ctx.font = `800 26px ${FONT_FAMILY}`;
-    ctx.fillText(
-      formatDailyDisplayName(route),
-      w * 0.5,
-      cy + 68,
-      w - 36
-    );
+    ctx.font = `800 24px ${FONT_FAMILY}`;
+    ctx.fillText(truncateText(ctx, formatDailyDisplayName(route), w - 36), w * 0.5, cy + 68);
 
     // Grade · Height · RealName · FreeSolo
     ctx.font = `600 12px ${MONO_FAMILY}`;
@@ -2061,16 +2543,15 @@ export class WxCanvasUI {
     const metaParts = [route.grade, `${route.heightM}m`];
     if (route.realName) metaParts.push(route.realName);
     if (engine.isFreeSolo) metaParts.push('徒手无保护');
-    ctx.fillText(metaParts.join(' · '), w * 0.5, cy + 96, w - 36);
+    ctx.fillText(truncateText(ctx, metaParts.join(' · '), w - 36), w * 0.5, cy + 96);
 
     // Badge Motto
     ctx.fillStyle = '#94A3B8';
     ctx.font = `500 11px ${FONT_FAMILY}`;
     ctx.fillText(
-      `${badge.title} — ${badge.emblemMotto ?? route.location ?? badge.subtitle}`,
+      truncateText(ctx, `${badge.title} — ${badge.emblemMotto ?? route.location ?? badge.subtitle}`, w - 40),
       w * 0.5,
-      cy + 120,
-      w - 40
+      cy + 120
     );
 
     // Hairline Progress Trace
@@ -2111,6 +2592,9 @@ export class WxCanvasUI {
     const isReading = engine.isReadingRoute;
     const supportsBook = isRouteBookSupported(route);
     const isFreeSolo = engine.isFreeSolo;
+
+    // 0. Peripheral Stamina Tension & Recovery Edge Glow (Zero Center Occlusion)
+    this.renderStaminaEdgeGlow(ctx, engine, vp, nowMs);
 
     // ------------------------------------------------------------------
     // A. TOP-LEFT UTILITY STACK: Back / Mute / Restart (44x44 dark buttons)
@@ -2226,11 +2710,11 @@ export class WxCanvasUI {
       const c1iw = col1W - 12;
       ctx.textAlign = 'left';
       ctx.fillStyle = '#E2E8F0';
-      ctx.font = `600 9.5px ${FONT_FAMILY}`;
+      ctx.font = `600 10px ${FONT_FAMILY}`;
       ctx.fillText(`耐力·${stamStatus}`, c1x, row2Y + 11);
       ctx.textAlign = 'right';
       ctx.fillStyle = '#F1F5F9';
-      ctx.font = `700 9.5px ${MONO_FAMILY}`;
+      ctx.font = `700 10px ${MONO_FAMILY}`;
       const pctText = `${stamPct}%`;
       ctx.fillText(pctText, c1x + c1iw, row2Y + 11);
       const pw = ctx.measureText(pctText).width;
@@ -2260,11 +2744,11 @@ export class WxCanvasUI {
       const healthPct = Math.round(climber.health);
       ctx.textAlign = 'left';
       ctx.fillStyle = '#CBD5E1';
-      ctx.font = `500 9.5px ${FONT_FAMILY}`;
+      ctx.font = `500 10px ${FONT_FAMILY}`;
       ctx.fillText('体力', c2x, row2Y + 11);
       ctx.textAlign = 'right';
       ctx.fillStyle = '#F1F5F9';
-      ctx.font = `700 9.5px ${MONO_FAMILY}`;
+      ctx.font = `700 10px ${MONO_FAMILY}`;
       ctx.fillText(`${healthPct}%`, c2x + c2iw, row2Y + 11);
       ctx.fillStyle = '#1E293B';
       ctx.fillRect(c2x, row2Y + 21, c2iw, 5);
@@ -2284,17 +2768,17 @@ export class WxCanvasUI {
         ctx.font = `500 9px ${FONT_FAMILY}`;
         ctx.fillText('徒手', c3x + c3iw * 0.5, row2Y + 11);
         ctx.fillStyle = '#FCD34D';
-        ctx.font = `700 9.5px ${MONO_FAMILY}`;
+        ctx.font = `700 10px ${MONO_FAMILY}`;
         ctx.fillText('耗体-50%', c3x + c3iw * 0.5, row2Y + 24);
       } else {
         const chalkPct = Math.round(climber.chalk);
         ctx.textAlign = 'left';
         ctx.fillStyle = '#CBD5E1';
-        ctx.font = `500 9.5px ${FONT_FAMILY}`;
+        ctx.font = `500 10px ${FONT_FAMILY}`;
         ctx.fillText('镁粉', c3x, row2Y + 11);
         ctx.textAlign = 'right';
         ctx.fillStyle = '#F1F5F9';
-        ctx.font = `700 9.5px ${MONO_FAMILY}`;
+        ctx.font = `700 10px ${MONO_FAMILY}`;
         ctx.fillText(`${chalkPct}%`, c3x + c3iw, row2Y + 11);
         ctx.fillStyle = '#1E293B';
         ctx.fillRect(c3x, row2Y + 21, c3iw, 5);
@@ -2322,10 +2806,13 @@ export class WxCanvasUI {
       ctx.fillStyle = '#F4F1EA';
       ctx.font = `600 10px ${MONO_FAMILY}`;
       ctx.fillText(
-        `${lastAttempt ? '路书复盘' : '路书读线'} · 已标 ${engine.betaPins.length} 步 · ${saveLabel}`,
+        truncateText(
+          ctx,
+          `${lastAttempt ? '路书复盘' : '路书读线'} · 已标 ${engine.betaPins.length} 步 · ${saveLabel}`,
+          row2W - 10
+        ),
         row2CenterX,
-        row2Y + 11,
-        row2W - 10
+        row2Y + 11
       );
 
       if (lastAttempt) {
@@ -2344,12 +2831,15 @@ export class WxCanvasUI {
         ).length;
         const riskText = riskCount > 0 ? ` · 风险区 ${riskCount}` : '';
         ctx.fillStyle = lastAttempt.outcome === 'SUMMIT' ? '#6EE7B7' : '#FDBA74';
-        ctx.font = `600 9.5px ${MONO_FAMILY}`;
+        ctx.font = `600 10px ${MONO_FAMILY}`;
         ctx.fillText(
-          `${outcomeLabel} · ${lastAttempt.maxAltitudeM.toFixed(1)}/${lastAttempt.routeHeightM}m · ${lastAttempt.movesMade} 步${riskText}`,
+          truncateText(
+            ctx,
+            `${outcomeLabel} · ${lastAttempt.maxAltitudeM.toFixed(1)}/${lastAttempt.routeHeightM}m · ${lastAttempt.movesMade} 步${riskText}`,
+            row2W - 12
+          ),
           row2CenterX,
-          row2Y + 27,
-          row2W - 12
+          row2Y + 27
         );
       }
 
@@ -2444,7 +2934,7 @@ export class WxCanvasUI {
         drawWxIcon(ctx, item.icon, leftRailX + 26, ly + btnH * 0.34, btnH >= 40 ? 14 : 12, fg);
         ctx.textAlign = 'center';
         ctx.fillStyle = fg;
-        ctx.font = `600 ${btnH >= 40 ? 10 : 9.5}px ${FONT_FAMILY}`;
+        ctx.font = `600 10px ${FONT_FAMILY}`;
         ctx.fillText(item.label, leftRailX + 26, ly + btnH * 0.74);
         this.addHit(item.id, leftRailX, ly, 52, btnH, item.onTap);
         ly += btnH + btnGap;
@@ -2478,51 +2968,115 @@ export class WxCanvasUI {
         }
       }
     } else {
-      // Climbing Left Tactical Buttons: Roadbook + Contextual Shake-Out
+      // Climbing Left Tactical Buttons: Shake-Out + Lightweight CoM Toggle + Roadbook (1:1 GameHUD.tsx)
       const showShake = engine.canShakeOut && !engine.isDraggingLimb;
-      const count = (supportsBook ? 1 : 0) + (showShake ? 1 : 0);
-      let ly = leftRailBottom - count * 60;
-
-      if (supportsBook) {
-        drawBox(ctx, leftRailX, ly, 54, 54, {
-          fill: 'rgba(20, 24, 32, 0.86)',
-          stroke: 'rgba(56, 189, 248, 0.52)',
-          lineWidth: 1.2,
-        });
-        drawWxIcon(ctx, 'roadbook', leftRailX + 27, ly + 16, 15, '#BAE6FD', 'roadbook');
-        ctx.textAlign = 'center';
-        ctx.fillStyle = '#BAE6FD';
-        ctx.font = `600 11px ${FONT_FAMILY}`;
-        ctx.fillText('路书', leftRailX + 27, ly + 34);
-        if (engine.betaPins.length > 0) {
-          ctx.fillStyle = '#7DD3FC';
-          ctx.font = `600 9px ${MONO_FAMILY}`;
-          ctx.fillText(`${engine.betaPins.length}步`, leftRailX + 27, ly + 46);
-        }
-        this.addHit('hud-roadbook', leftRailX, ly, 54, 54, () => engine.toggleRouteRead());
-        ly += 60;
-      }
+      const showPelvisToggle = !climber.isFalling && !climber.dynoFlight;
+      const leftBtnW = 48;
+      const leftBtnH = 46;
+      const leftBtnGap = 6;
+      const count = (showShake ? 1 : 0) + (showPelvisToggle ? 1 : 0) + (supportsBook ? 1 : 0);
+      const totalLeftH = count > 0 ? count * leftBtnH + (count - 1) * leftBtnGap : 0;
+      let ly = leftRailBottom - totalLeftH;
 
       if (showShake) {
-        drawBox(ctx, leftRailX, ly, 54, 54, {
+        drawBox(ctx, leftRailX, ly, leftBtnW, leftBtnH, {
           fill: 'rgba(15, 31, 27, 0.92)',
           stroke: 'rgba(52, 211, 153, 0.65)',
           lineWidth: 1.2,
         });
-        drawWxIcon(ctx, 'shake', leftRailX + 27, ly + 16, 15, '#A7F3D0', 'shake');
+        drawWxIcon(ctx, 'shake', leftRailX + leftBtnW * 0.5, ly + 13, 14, '#A7F3D0', 'shake');
         ctx.textAlign = 'center';
         ctx.fillStyle = '#A7F3D0';
-        ctx.font = `600 11px ${FONT_FAMILY}`;
-        ctx.fillText('甩臂', leftRailX + 27, ly + 34);
+        ctx.font = `600 10px ${FONT_FAMILY}`;
+        ctx.fillText('甩臂', leftRailX + leftBtnW * 0.5, ly + 28);
         ctx.fillStyle = '#6EE7B7';
         ctx.font = `500 9px ${FONT_FAMILY}`;
-        ctx.fillText('回耐', leftRailX + 27, ly + 46);
-        this.addHit('hud-shake', leftRailX, ly, 54, 54, () => engine.shakeOutHand());
+        ctx.fillText('回耐', leftRailX + leftBtnW * 0.5, ly + 39);
+        this.addHit('hud-shake', leftRailX, ly, leftBtnW, leftBtnH, () => engine.shakeOutHand());
+        ly += leftBtnH + leftBtnGap;
+      }
+
+      if (showPelvisToggle) {
+        const isPelvisMode = engine.selectedControlNode === 'pelvis';
+        const isPelvisShifted =
+          Math.hypot(climber.pelvisOffset?.x ?? 0, climber.pelvisOffset?.y ?? 0) > 3;
+        const advPulse =
+          engine.tutorial.active && engine.tutorial.variant === 'advanced' && engine.tutorial.step === 1;
+        const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.01);
+        const isPressed =
+          this.dockPressState?.kind === 'pelvisQuick' && this.dockPressState.nodeId === 'pelvis';
+
+        ctx.save();
+        if (isPressed) {
+          ctx.translate(leftRailX + leftBtnW * 0.5, ly + leftBtnH * 0.5);
+          ctx.scale(0.94, 0.94);
+          ctx.translate(-(leftRailX + leftBtnW * 0.5), -(ly + leftBtnH * 0.5));
+        }
+        drawBox(ctx, leftRailX, ly, leftBtnW, leftBtnH, {
+          fill: isPelvisMode
+            ? 'rgba(245, 158, 11, 0.28)'
+            : advPulse
+              ? `rgba(42, 30, 14, ${0.84 + pulse * 0.14})`
+              : 'rgba(20, 24, 32, 0.86)',
+          stroke: isPelvisMode
+            ? 'rgba(251, 191, 36, 0.92)'
+            : advPulse
+              ? 'rgba(251, 191, 36, 0.85)'
+              : 'rgba(255, 255, 255, 0.24)',
+          lineWidth: isPelvisMode || advPulse ? 1.5 : 1.1,
+        });
+        const iconFg = isPelvisMode ? '#FCD34D' : advPulse ? '#FDE68A' : '#E2E8F0';
+        drawWxIcon(ctx, 'lean', leftRailX + leftBtnW * 0.5, ly + 13, 14, iconFg, 'lean');
+        ctx.textAlign = 'center';
+        ctx.fillStyle = isPelvisMode ? '#FEF3C7' : advPulse ? '#FDE68A' : '#F1F5F9';
+        ctx.font = `600 10px ${FONT_FAMILY}`;
+        ctx.fillText(isPelvisMode ? '调重心' : '重心', leftRailX + leftBtnW * 0.5, ly + 28);
+        if (isPelvisMode) {
+          ctx.fillStyle = '#FCD34D';
+          ctx.font = `500 9px ${FONT_FAMILY}`;
+          ctx.fillText('拖岩壁', leftRailX + leftBtnW * 0.5, ly + 39);
+        } else if (isPelvisShifted) {
+          ctx.fillStyle = 'rgba(252, 211, 77, 0.85)';
+          ctx.font = `500 9px ${FONT_FAMILY}`;
+          ctx.fillText('已偏移', leftRailX + leftBtnW * 0.5, ly + 39);
+        }
+        ctx.restore();
+
+        // Register in dockHitTargets so both tap-toggle and press-and-slide-out CoM drag work!
+        this.dockHitTargets.push({
+          id: 'hud-pelvis-toggle',
+          kind: 'pelvisQuick',
+          nodeId: 'pelvis',
+          x: leftRailX - 4,
+          y: ly - 3,
+          w: leftBtnW + 8,
+          h: leftBtnH + 6,
+        });
+        ly += leftBtnH + leftBtnGap;
+      }
+
+      if (supportsBook) {
+        drawBox(ctx, leftRailX, ly, leftBtnW, leftBtnH, {
+          fill: 'rgba(20, 24, 32, 0.86)',
+          stroke: 'rgba(56, 189, 248, 0.52)',
+          lineWidth: 1.2,
+        });
+        drawWxIcon(ctx, 'roadbook', leftRailX + leftBtnW * 0.5, ly + 13, 14, '#BAE6FD', 'roadbook');
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#BAE6FD';
+        ctx.font = `600 10px ${FONT_FAMILY}`;
+        ctx.fillText('路书', leftRailX + leftBtnW * 0.5, ly + 28);
+        if (engine.betaPins.length > 0) {
+          ctx.fillStyle = '#7DD3FC';
+          ctx.font = `600 9px ${MONO_FAMILY}`;
+          ctx.fillText(`${engine.betaPins.length}步`, leftRailX + leftBtnW * 0.5, ly + 39);
+        }
+        this.addHit('hud-roadbook', leftRailX, ly, leftBtnW, leftBtnH, () => engine.toggleRouteRead());
       }
     }
 
     // ------------------------------------------------------------------
-    // D. BOTTOM-LEFT FRAMELESS ALTITUDE PROGRESS READOUT (1:1 GameHUD.tsx)
+    // D. BOTTOM-LEFT FRAMELESS ALTITUDE PROGRESS READOUT (Zero shadowBlur!)
     // ------------------------------------------------------------------
     const progPct = Math.max(
       0,
@@ -2532,36 +3086,39 @@ export class WxCanvasUI {
     const blY = h - bottomSafe;
     const curPitch = engine.currentPitch;
 
-    ctx.save();
-    ctx.shadowColor = 'rgba(0, 0, 0, 0.9)';
-    ctx.shadowBlur = 4;
     ctx.textAlign = 'left';
-    ctx.fillStyle = curPitch?.isCrux ? '#FCD34D' : 'rgba(254, 243, 199, 0.92)';
     ctx.font = `600 10px ${FONT_FAMILY}`;
-    ctx.fillText(
+    drawShadowedText(
+      ctx,
       truncateText(
         ctx,
         curPitch ? `${engine.displayClimberName} · ${curPitch.name}` : engine.displayClimberName,
-        142
+        136
       ),
       blX,
-      blY - 40
+      blY - 40,
+      curPitch?.isCrux ? '#FCD34D' : 'rgba(254, 243, 199, 0.94)'
     );
 
-    ctx.fillStyle = PAPER;
     ctx.font = `800 24px ${MONO_FAMILY}`;
     const pctStr = `${progPct}%`;
-    ctx.fillText(pctStr, blX, blY - 18);
+    drawShadowedText(ctx, pctStr, blX, blY - 18, PAPER);
     const pctW = ctx.measureText(pctStr).width;
-    ctx.fillStyle = 'rgba(203, 213, 225, 0.9)';
     ctx.font = `600 10px ${MONO_FAMILY}`;
-    ctx.fillText(`${Math.round(engine.stats.altitudeM)}m`, blX + pctW + 5, blY - 14);
-    ctx.restore();
+    drawShadowedText(
+      ctx,
+      `${Math.round(engine.stats.altitudeM)}m`,
+      blX + pctW + 5,
+      blY - 14,
+      'rgba(203, 213, 225, 0.92)'
+    );
 
     // Progress hairline with Crux amber bands & Bivouac emerald ticks
-    const pBarW = 100;
+    const pBarW = 96;
     const pBarY = blY - 4;
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.22)';
+    ctx.fillStyle = 'rgba(0, 0, 0, 0.48)';
+    ctx.fillRect(blX, pBarY + 1, pBarW, 3);
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.24)';
     ctx.fillRect(blX, pBarY, pBarW, 3);
     for (const p of engine.pitchSections) {
       if (!p.isCrux) continue;
@@ -2579,9 +3136,21 @@ export class WxCanvasUI {
     }
 
     // ------------------------------------------------------------------
-    // E. LOWER-RIGHT THUMB RAIL (Piton/Chalk OR Roadbook Edit & Confirm)
+    // E. LOWER-RIGHT THUMB RAIL (Roadbook Edit OR Contextually-Shown Piton/Chalk)
+    // 1:1 GameHUD.tsx: hidden during clean climbing unless overlapping,
+    // selected, or highlighted by basic tutorial step 2/3.
     // ------------------------------------------------------------------
-    const rightBtnW = 56;
+    const hasOverlapOrSelectedNode =
+      engine.overlappingControlNodes.length >= 2 ||
+      engine.pendingTapHoldCandidates.length >= 2 ||
+      engine.selectedControlNode !== null;
+    const showFloatingGearActions =
+      hasOverlapOrSelectedNode ||
+      (engine.tutorial.active &&
+        engine.tutorial.variant === 'basic' &&
+        (engine.tutorial.step === 2 || engine.tutorial.step === 3));
+
+    const rightBtnW = isReading ? 54 : 48;
     const rightX = w - padEdge - rightBtnW;
 
     if (supportsBook && isReading) {
@@ -2673,7 +3242,7 @@ export class WxCanvasUI {
         drawWxIcon(ctx, a.icon, rightX + rightBtnW * 0.5, ry + a.h * 0.36, 14, a.fg);
         ctx.textAlign = 'center';
         ctx.fillStyle = a.fg;
-        ctx.font = `700 10.5px ${FONT_FAMILY}`;
+        ctx.font = `700 11px ${FONT_FAMILY}`;
         ctx.fillText(a.label, rightX + rightBtnW * 0.5, ry + a.h * 0.74);
         ctx.restore();
         if (!a.disabled) {
@@ -2681,98 +3250,262 @@ export class WxCanvasUI {
         }
         ry += a.h + 6;
       }
-    } else if (isFreeSolo) {
-      const fsH = 44;
-      const fsY = h - bottomSafe - fsH;
-      drawBox(ctx, rightX + 4, fsY, 52, fsH, {
-        fill: 'rgba(27, 17, 21, 0.86)',
-        stroke: 'rgba(239, 68, 68, 0.52)',
-        lineWidth: 1,
-      });
-      ctx.textAlign = 'center';
-      ctx.fillStyle = '#FECACA';
-      ctx.font = `700 10px ${FONT_FAMILY}`;
-      ctx.fillText('徒手', rightX + 30, fsY + 15);
-      ctx.fillStyle = '#FCD34D';
-      ctx.font = `700 9.5px ${MONO_FAMILY}`;
-      ctx.fillText('SSS', rightX + 30, fsY + 30);
-    } else {
-      const btnH = 60;
-      const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.01);
-      const pitonPulse =
-        engine.tutorial.active && engine.tutorial.variant === 'basic' && engine.tutorial.step === 2;
-      const chalkPulse =
-        engine.tutorial.active && engine.tutorial.variant === 'basic' && engine.tutorial.step === 3;
+    } else if (showFloatingGearActions && !climber.isFalling && climber.dynoFlight === null) {
+      const railAlpha = engine.isDraggingLimb ? 0.28 : 1;
+      if (isFreeSolo) {
+        const fsH = 42;
+        const fsY = h - bottomSafe - fsH;
+        ctx.save();
+        ctx.globalAlpha = railAlpha;
+        drawBox(ctx, rightX, fsY, rightBtnW, fsH, {
+          fill: 'rgba(27, 17, 21, 0.86)',
+          stroke: 'rgba(239, 68, 68, 0.52)',
+          lineWidth: 1,
+        });
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#FECACA';
+        ctx.font = `700 10px ${FONT_FAMILY}`;
+        ctx.fillText('徒手', rightX + rightBtnW * 0.5, fsY + 14);
+        ctx.fillStyle = '#FCD34D';
+        ctx.font = `700 10px ${MONO_FAMILY}`;
+        ctx.fillText('SSS', rightX + rightBtnW * 0.5, fsY + 29);
+        ctx.restore();
+      } else {
+        const btnH = 50;
+        const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.01);
+        const pitonPulse =
+          engine.tutorial.active && engine.tutorial.variant === 'basic' && engine.tutorial.step === 2;
+        const chalkPulse =
+          engine.tutorial.active && engine.tutorial.variant === 'basic' && engine.tutorial.step === 3;
 
-      const pitonDisabled =
-        climber.pitonsLeft <= 0 || climber.isFalling || climber.dynoFlight !== null;
-      const chalkDisabled =
-        climber.chalkUses <= 0 || climber.isFalling || climber.dynoFlight !== null;
+        const pitonDisabled =
+          climber.pitonsLeft <= 0 || climber.isFalling || climber.dynoFlight !== null || engine.isDraggingLimb;
+        const chalkDisabled =
+          climber.chalkUses <= 0 || climber.isFalling || climber.dynoFlight !== null || engine.isDraggingLimb;
 
-      const chalkY = h - bottomSafe - btnH;
-      const pitonY = chalkY - btnH - 8;
+        const chalkY = h - bottomSafe - btnH;
+        const pitonY = chalkY - btnH - 6;
 
-      // Piton Button
-      ctx.save();
-      if (pitonDisabled) ctx.globalAlpha = 0.4;
-      drawBox(ctx, rightX, pitonY, rightBtnW, btnH, {
-        fill: pitonPulse
-          ? `rgba(234, 88, 12, ${0.75 + pulse * 0.25})`
-          : 'rgba(28, 22, 20, 0.88)',
-        stroke: pitonPulse ? '#FBBF24' : 'rgba(249, 115, 22, 0.58)',
-        lineWidth: pitonPulse ? 2 : 1.2,
-      });
-      const pFg = pitonPulse ? '#FFFFFF' : '#FED7AA';
-      drawWxIcon(ctx, 'piton', rightX + rightBtnW * 0.5, pitonY + 16, 15, pFg, 'piton');
-      ctx.textAlign = 'center';
-      ctx.fillStyle = pFg;
-      ctx.font = `600 11px ${FONT_FAMILY}`;
-      ctx.fillText('岩钉', rightX + rightBtnW * 0.5, pitonY + 35);
-      ctx.fillStyle = pitonPulse ? '#FEF3C7' : '#FDBA74';
-      ctx.font = `700 10px ${MONO_FAMILY}`;
-      ctx.fillText(`×${climber.pitonsLeft}`, rightX + rightBtnW * 0.5, pitonY + 49);
-      ctx.restore();
-      if (!pitonDisabled) {
-        this.addHit('hud-piton', rightX, pitonY, rightBtnW, btnH, () => engine.placePiton());
-      }
+        // Piton Button
+        ctx.save();
+        ctx.globalAlpha = pitonDisabled ? Math.min(railAlpha, 0.4) : railAlpha;
+        drawBox(ctx, rightX, pitonY, rightBtnW, btnH, {
+          fill: pitonPulse
+            ? `rgba(234, 88, 12, ${0.75 + pulse * 0.25})`
+            : 'rgba(28, 22, 20, 0.88)',
+          stroke: pitonPulse ? '#FBBF24' : 'rgba(249, 115, 22, 0.58)',
+          lineWidth: pitonPulse ? 2 : 1.2,
+        });
+        const pFg = pitonPulse ? '#FFFFFF' : '#FED7AA';
+        drawWxIcon(ctx, 'piton', rightX + rightBtnW * 0.5, pitonY + 14, 14, pFg, 'piton');
+        ctx.textAlign = 'center';
+        ctx.fillStyle = pFg;
+        ctx.font = `600 10px ${FONT_FAMILY}`;
+        ctx.fillText('岩钉', rightX + rightBtnW * 0.5, pitonY + 30);
+        ctx.fillStyle = pitonPulse ? '#FEF3C7' : '#FDBA74';
+        ctx.font = `700 9px ${MONO_FAMILY}`;
+        ctx.fillText(`×${climber.pitonsLeft}`, rightX + rightBtnW * 0.5, pitonY + 42);
+        ctx.restore();
+        if (!pitonDisabled) {
+          this.addHit('hud-piton', rightX, pitonY, rightBtnW, btnH, () => engine.placePiton());
+        }
 
-      // Chalk Button
-      ctx.save();
-      if (chalkDisabled) ctx.globalAlpha = 0.4;
-      drawBox(ctx, rightX, chalkY, rightBtnW, btnH, {
-        fill: chalkPulse
-          ? `rgba(241, 245, 249, ${0.82 + pulse * 0.18})`
-          : 'rgba(20, 24, 32, 0.88)',
-        stroke: chalkPulse ? '#FBBF24' : 'rgba(255, 255, 255, 0.26)',
-        lineWidth: chalkPulse ? 2 : 1.2,
-      });
-      const cFg = chalkPulse ? '#0F172A' : '#F1F5F9';
-      drawWxIcon(ctx, 'chalk', rightX + rightBtnW * 0.5, chalkY + 16, 15, cFg, 'chalk');
-      ctx.textAlign = 'center';
-      ctx.fillStyle = cFg;
-      ctx.font = `600 11px ${FONT_FAMILY}`;
-      ctx.fillText('镁粉', rightX + rightBtnW * 0.5, chalkY + 35);
-      ctx.fillStyle = chalkPulse ? '#334155' : '#CBD5E1';
-      ctx.font = `700 10px ${MONO_FAMILY}`;
-      ctx.fillText(`×${climber.chalkUses}`, rightX + rightBtnW * 0.5, chalkY + 49);
-      ctx.restore();
-      if (!chalkDisabled) {
-        this.addHit('hud-chalk', rightX, chalkY, rightBtnW, btnH, () => engine.applyChalk());
+        // Chalk Button
+        ctx.save();
+        ctx.globalAlpha = chalkDisabled ? Math.min(railAlpha, 0.4) : railAlpha;
+        drawBox(ctx, rightX, chalkY, rightBtnW, btnH, {
+          fill: chalkPulse
+            ? `rgba(241, 245, 249, ${0.82 + pulse * 0.18})`
+            : 'rgba(20, 24, 32, 0.88)',
+          stroke: chalkPulse ? '#FBBF24' : 'rgba(255, 255, 255, 0.26)',
+          lineWidth: chalkPulse ? 2 : 1.2,
+        });
+        const cFg = chalkPulse ? '#0F172A' : '#F1F5F9';
+        drawWxIcon(ctx, 'chalk', rightX + rightBtnW * 0.5, chalkY + 14, 14, cFg, 'chalk');
+        ctx.textAlign = 'center';
+        ctx.fillStyle = cFg;
+        ctx.font = `600 10px ${FONT_FAMILY}`;
+        ctx.fillText('镁粉', rightX + rightBtnW * 0.5, chalkY + 30);
+        ctx.fillStyle = chalkPulse ? '#334155' : '#CBD5E1';
+        ctx.font = `700 9px ${MONO_FAMILY}`;
+        ctx.fillText(`×${climber.chalkUses}`, rightX + rightBtnW * 0.5, chalkY + 42);
+        ctx.restore();
+        if (!chalkDisabled) {
+          this.addHit('hud-chalk', rightX, chalkY, rightBtnW, btnH, () => engine.applyChalk());
+        }
       }
     }
 
     // ------------------------------------------------------------------
-    // F. CONTEXTUAL OVERLAP CONTROL SELECTOR (Strictly Hidden When No Overlap!)
-    // 100% aligned with GameHUD.tsx + User Decision 4
+    // F. COMPACT SEMICIRCULAR BOTTOM CONTROL ARC & FLOATING RELEASE BUTTON
+    // (1:1 GameHUD.tsx: hidden unless overlapping, pending hold choice,
+    //  selected releasable limb, or shifted CoM selected)
     // ------------------------------------------------------------------
-    if (
-      engine.overlappingControlNodes.length >= 2 &&
-      !isReading &&
-      !climber.isFalling &&
-      !climber.dynoFlight
-    ) {
+    if (!isReading && !climber.isFalling && !climber.dynoFlight) {
       this.renderContextualOverlapBar(ctx, engine, w, h, bottomSafe, nowMs);
     }
+
+    // ------------------------------------------------------------------
+    // G. MOBILE AUTO-SNAP OPPOSITE-SIDE LOCK READOUT (1:1 App.tsx)
+    // ------------------------------------------------------------------
+    if (!isReading && !climber.isFalling && !climber.dynoFlight && engine.mobileSnapLock) {
+      this.renderMobileSnapLockReadout(ctx, engine, vp, nowMs);
+    }
+  }
+
+  private renderStaminaEdgeGlow(
+    ctx: CanvasRenderingContext2D,
+    engine: ClimbingEngine,
+    vp: PlatformViewportMetrics,
+    nowMs: number
+  ): void {
+    const climber = engine.climber;
+    const isReading = engine.isReadingRoute;
+    const stamPct = Math.round((climber.stamina / Math.max(1, climber.maxStamina)) * 100);
+    const isCritical = !isReading && !climber.isFalling && stamPct <= 25;
+    const isSevere = isCritical && stamPct <= 14;
+    const isRecovering =
+      !isReading &&
+      !climber.isFalling &&
+      (engine.staminaRatePerSec > 0.35 || climber.isShakingOut || climber.isResting) &&
+      stamPct < 99;
+
+    const recovered = engine.stats.staminaRecovered ?? 0;
+    if (recovered < this.lastStaminaRecovered) {
+      this.lastStaminaRecovered = recovered;
+    }
+    const deltaRecovered = recovered - this.lastStaminaRecovered;
+    const enteredRecovery = isRecovering && !this.wasRecoveringStamina;
+    if (
+      !isReading &&
+      !climber.isFalling &&
+      (enteredRecovery || deltaRecovered >= 1.2) &&
+      nowMs - this.lastRecoveryFlashMs >= 950
+    ) {
+      this.lastRecoveryFlashMs = nowMs;
+      this.recoveryFlashUntilMs = nowMs + 650;
+      this.lastStaminaRecovered = recovered;
+    } else if (deltaRecovered >= 1.2) {
+      this.lastStaminaRecovered = recovered;
+    }
+    this.wasRecoveringStamina = isRecovering;
+
+    const w = vp.width;
+    const h = vp.height;
+
+    const drawEdgeBand = (rgb: string, alpha: number, thickness: number) => {
+      if (alpha <= 0.005) return;
+      ctx.save();
+      // Top edge
+      const gTop = ctx.createLinearGradient(0, 0, 0, thickness);
+      gTop.addColorStop(0, `rgba(${rgb}, ${alpha.toFixed(3)})`);
+      gTop.addColorStop(1, `rgba(${rgb}, 0)`);
+      ctx.fillStyle = gTop;
+      ctx.fillRect(0, 0, w, thickness);
+      // Bottom edge
+      const gBot = ctx.createLinearGradient(0, h, 0, h - thickness);
+      gBot.addColorStop(0, `rgba(${rgb}, ${alpha.toFixed(3)})`);
+      gBot.addColorStop(1, `rgba(${rgb}, 0)`);
+      ctx.fillStyle = gBot;
+      ctx.fillRect(0, h - thickness, w, thickness);
+      // Left edge
+      const gLeft = ctx.createLinearGradient(0, 0, thickness, 0);
+      gLeft.addColorStop(0, `rgba(${rgb}, ${(alpha * 0.85).toFixed(3)})`);
+      gLeft.addColorStop(1, `rgba(${rgb}, 0)`);
+      ctx.fillStyle = gLeft;
+      ctx.fillRect(0, 0, thickness, h);
+      // Right edge
+      const gRight = ctx.createLinearGradient(w, 0, w - thickness, 0);
+      gRight.addColorStop(0, `rgba(${rgb}, ${(alpha * 0.85).toFixed(3)})`);
+      gRight.addColorStop(1, `rgba(${rgb}, 0)`);
+      ctx.fillStyle = gRight;
+      ctx.fillRect(w - thickness, 0, thickness, h);
+      ctx.restore();
+    };
+
+    if (isCritical) {
+      const freq = isSevere ? 0.0095 : 0.0055;
+      const breath = 0.5 + 0.5 * Math.sin(nowMs * freq);
+      const baseAlpha = isSevere ? 0.22 + breath * 0.2 : 0.12 + breath * 0.14;
+      const effAlpha = isRecovering ? baseAlpha * 0.45 : baseAlpha;
+      drawEdgeBand('239, 68, 68', effAlpha, isSevere ? 42 : 30);
+    }
+
+    if (isRecovering) {
+      const breath = 0.5 + 0.5 * Math.sin(nowMs * 0.006);
+      drawEdgeBand('52, 211, 153', 0.1 + breath * 0.1, 28);
+    }
+
+    if (nowMs < this.recoveryFlashUntilMs && !isReading && !climber.isFalling) {
+      const t = Math.max(0, (this.recoveryFlashUntilMs - nowMs) / 650);
+      drawEdgeBand('52, 211, 153', 0.26 * t, 36);
+    }
+  }
+
+  private renderMobileSnapLockReadout(
+    ctx: CanvasRenderingContext2D,
+    engine: ClimbingEngine,
+    vp: PlatformViewportMetrics,
+    nowMs: number
+  ): void {
+    const lock = engine.mobileSnapLock;
+    if (!lock) return;
+    const w = vp.width;
+    const h = vp.height;
+    const padEdge = 8;
+    const titleText = `${lock.isDyno ? '跃锁' : '已锁'}：${lock.holdLabel}`;
+    const limbText = CONTROL_NODE_LABELS[lock.limbId] ?? '';
+
+    ctx.font = `700 12px ${FONT_FAMILY}`;
+    const titleW = ctx.measureText(titleText).width;
+    ctx.font = `600 10px ${FONT_FAMILY}`;
+    const subW = ctx.measureText(`${limbText} · 松手抓握`).width;
+
+    const cardW = Math.min(Math.max(118, Math.max(titleW, subW) + 30), Math.round(w * 0.56));
+    const cardH = 44;
+    const cardX = lock.side === 'left' ? padEdge : w - padEdge - cardW;
+    const cardY = Math.round(Math.max(vp.capsuleBottom + 110, Math.min(h - 210, h * 0.41)));
+
+    const accentStroke = lock.isDyno ? 'rgba(251, 191, 36, 0.92)' : 'rgba(52, 211, 153, 0.9)';
+    const accentDot = lock.isDyno ? '#FBBF24' : '#34D399';
+    const accentBg = lock.isDyno ? 'rgba(28, 22, 12, 0.92)' : 'rgba(13, 27, 24, 0.92)';
+
+    ctx.save();
+    traceSafeRoundRect(ctx, cardX, cardY, cardW, cardH, 6);
+    ctx.fillStyle = accentBg;
+    ctx.fill();
+    ctx.lineWidth = 1.6;
+    ctx.strokeStyle = accentStroke;
+    ctx.stroke();
+
+    // Pulsing lock beacon dot
+    const pulse = 0.55 + 0.45 * Math.sin(nowMs * 0.014);
+    ctx.globalAlpha = 0.35 + pulse * 0.45;
+    ctx.beginPath();
+    ctx.arc(cardX + 13, cardY + 15, 5.5, 0, Math.PI * 2);
+    ctx.fillStyle = accentDot;
+    ctx.fill();
+    ctx.globalAlpha = 1;
+    ctx.beginPath();
+    ctx.arc(cardX + 13, cardY + 15, 3, 0, Math.PI * 2);
+    ctx.fillStyle = accentDot;
+    ctx.fill();
+
+    // Primary lock text
+    ctx.textAlign = 'left';
+    ctx.fillStyle = lock.isDyno ? '#FEF3C7' : '#ECFDF5';
+    ctx.font = `700 12px ${FONT_FAMILY}`;
+    ctx.fillText(truncateText(ctx, titleText, cardW - 28), cardX + 23, cardY + 15);
+
+    // Secondary limb hint
+    ctx.fillStyle = lock.isDyno ? '#FCD34D' : '#6EE7B7';
+    ctx.font = `600 10px ${FONT_FAMILY}`;
+    ctx.fillText(
+      truncateText(ctx, `${limbText} · ${lock.isDyno ? '蓄力松手跃抓' : '松手抓握'}`, cardW - 22),
+      cardX + 12,
+      cardY + 32
+    );
+    ctx.restore();
   }
 
   private renderTopStatusCue(
@@ -2803,7 +3536,7 @@ export class WxCanvasUI {
         onDismiss?: () => void;
       }
     ) => {
-      ctx.font = `600 10.5px ${FONT_FAMILY}`;
+      ctx.font = `600 11px ${FONT_FAMILY}`;
       const textW = ctx.measureText(text).width;
       const extraL = opts.dotColor || opts.icon ? 16 : 0;
       const extraR = opts.onDismiss ? 22 : 0;
@@ -3034,134 +3767,346 @@ export class WxCanvasUI {
     nowMs: number
   ): void {
     const climber = engine.climber;
-    const nodes = engine.overlappingControlNodes;
-    const hasPelvis = nodes.includes('pelvis');
+    const route = engine.world.route;
+    const pendingTapCandidates = engine.pendingTapHoldCandidates;
+    const hasPendingTapHold = pendingTapCandidates.length >= 2;
+    const hasOverlap = engine.overlappingControlNodes.length >= 2;
+    const displayControlNodes: ControlNodeId[] = hasPendingTapHold
+      ? pendingTapCandidates
+      : hasOverlap
+        ? engine.overlappingControlNodes
+        : [];
+    const hasNodeGroup = displayControlNodes.length >= 2;
+    const hasPelvisInOverlap =
+      !hasPendingTapHold && engine.overlappingControlNodes.includes('pelvis');
     const pelvisShifted =
       Math.hypot(climber.pelvisOffset?.x ?? 0, climber.pelvisOffset?.y ?? 0) > 3;
 
-    const pad = 4;
-    let gap = 4;
-    let btnW = 50;
-    let recenterW = hasPelvis && pelvisShifted ? 40 : 0;
-    const calcTotalW = () =>
-      pad * 2 +
-      nodes.length * btnW +
-      Math.max(0, nodes.length - 1) * gap +
-      (recenterW > 0 ? gap + recenterW : 0);
+    const selectedLimbId: LimbId | null =
+      !hasPendingTapHold && engine.selectedControlNode && engine.selectedControlNode !== 'pelvis'
+        ? engine.selectedControlNode
+        : null;
 
-    const rightBound = w - 68;
-    const inlineLeftBound = 114;
-    const inlineAvail = Math.max(120, rightBound - inlineLeftBound);
-    let totalW = calcTotalW();
-    if (totalW > inlineAvail) {
-      btnW = 44;
-      gap = 3;
-      recenterW = hasPelvis && pelvisShifted ? 34 : 0;
-      totalW = calcTotalW();
+    const canReleaseSelectedLimb = (() => {
+      if (!selectedLimbId) return false;
+      if (climber.limbs[selectedLimbId].holdId === null) return false;
+      if (climber.isResting) return true;
+      const otherAnchored = (['leftHand', 'rightHand', 'leftFoot', 'rightFoot'] as LimbId[]).filter(
+        (id) => id !== selectedLimbId && climber.limbs[id].holdId !== null
+      );
+      const otherHands = otherAnchored.filter((id) => climber.limbs[id].isHand);
+      return otherAnchored.length >= 2 && otherHands.length >= 1;
+    })();
+
+    const showFloatingOverlapRelease =
+      hasOverlap && !hasPendingTapHold && canReleaseSelectedLimb && Boolean(selectedLimbId);
+    const showInlineReleaseBtn = !hasOverlap && canReleaseSelectedLimb && Boolean(selectedLimbId);
+    const showRecenterBtn =
+      !hasPendingTapHold &&
+      pelvisShifted &&
+      (hasPelvisInOverlap || engine.selectedControlNode === 'pelvis');
+
+    if (!hasNodeGroup && !showInlineReleaseBtn && !showFloatingOverlapRelease && !showRecenterBtn) {
+      return;
     }
 
-    const barH = 38;
-    const fitsInline = totalW <= inlineAvail;
-    const leftBound = fitsInline ? inlineLeftBound : 8;
-    const fullAvail = Math.max(140, rightBound - leftBound);
-    if (totalW > fullAvail) {
-      const extraSlots = recenterW > 0 ? 1 : 0;
-      const totalGap = pad * 2 + Math.max(0, nodes.length + extraSlots - 1) * gap;
-      const slotCount = nodes.length + (extraSlots > 0 ? 0.8 : 0);
-      btnW = Math.max(34, Math.floor((fullAvail - totalGap) / Math.max(1, slotCount)));
-      recenterW = extraSlots > 0 ? Math.max(28, Math.floor(btnW * 0.8)) : 0;
-      totalW = calcTotalW();
-    }
+    const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.012);
 
-    const bx = Math.max(leftBound, Math.min(rightBound - totalW, leftBound + (fullAvail - totalW) * 0.5));
-    // Lift bar above bottom-left altitude readout only when 4–5 overlapping nodes cannot fit between altitude & right rail
-    const by = fitsInline ? h - bottomSafe - barH : h - bottomSafe - 54 - barH;
+    // 1. Floating Circular Release Button in Matching Left/Right Thumb Zone (On Limb Overlap)
+    if (showFloatingOverlapRelease && selectedLimbId) {
+      const isLeft = selectedLimbId === 'leftHand' || selectedLimbId === 'leftFoot';
+      const padEdge = 8;
+      const r = 25;
+      const supportsBook = isRouteBookSupported(route);
+      const showShake = engine.canShakeOut && !engine.isDraggingLimb;
+      const leftRailCount = 1 + (supportsBook ? 1 : 0) + (showShake ? 1 : 0);
+      const leftStackH = leftRailCount * 46 + Math.max(0, leftRailCount - 1) * 6;
+      const rightStackH = engine.isFreeSolo ? 42 : 50 * 2 + 6;
+      const cx = isLeft ? padEdge + r + 2 : w - padEdge - r - 2;
+      const cy = isLeft
+        ? h - bottomSafe - 74 - leftStackH - r - 14
+        : h - bottomSafe - rightStackH - r - 14;
+      const isPressed =
+        this.floatingReleasePress !== null && !this.floatingReleasePress.cancelled;
 
-    drawBox(ctx, bx, by, totalW, barH, {
-      fill: 'rgba(20, 24, 32, 0.9)',
-      stroke: 'rgba(255, 255, 255, 0.2)',
-      lineWidth: 1,
-    });
+      ctx.save();
+      if (engine.isDraggingLimb) ctx.globalAlpha = 0.25;
 
-    const pulse = 0.5 + 0.5 * Math.sin(nowMs * 0.015);
-    let nx = bx + pad;
-    const ny = by + pad;
-    const nh = barH - pad * 2;
-
-    for (const nodeId of nodes) {
-      const isPelvis = nodeId === 'pelvis';
-      const isSelected = engine.selectedControlNode === nodeId;
-      const limb = !isPelvis ? climber.limbs[nodeId as LimbId] : null;
-      const strain = limb ? Math.max(0, Math.min(1, limb.strain)) : 0;
-      const isCritical = !isPelvis && strain >= LIMB_STRAIN_CRITICAL;
-      const isElevated = !isPelvis && !isCritical && strain >= LIMB_STRAIN_ELEVATED;
-
-      let fill = 'rgba(255, 255, 255, 0.06)';
-      let stroke = 'rgba(255, 255, 255, 0.14)';
-      let fg = '#E2E8F0';
-      let dotColor = isPelvis
-        ? '#38BDF8'
-        : isCritical
-          ? '#FCA5A5'
-          : isElevated
-            ? '#FB923C'
-            : limb && limb.holdId === null
-              ? '#7DD3FC'
-              : '#FCD34D';
-
-      if (isCritical) {
-        fill = `rgba(220, 38, 38, ${0.26 + pulse * 0.24})`;
-        stroke = isSelected ? '#FCD34D' : '#F87171';
-        fg = '#FEF2F2';
-      } else if (isSelected) {
-        fill = isPelvis
-          ? 'rgba(14, 165, 233, 0.3)'
-          : isElevated
-            ? 'rgba(249, 115, 22, 0.3)'
-            : 'rgba(245, 158, 11, 0.3)';
-        stroke = isPelvis ? '#38BDF8' : isElevated ? '#FB923C' : '#FBBF24';
-        fg = isPelvis ? '#E0F2FE' : '#FEF3C7';
-      } else if (isElevated) {
-        fill = 'rgba(249, 115, 22, 0.2)';
-        stroke = 'rgba(251, 146, 60, 0.65)';
-        fg = '#FFEDD5';
+      // Ambient beacon ring
+      if (!isPressed) {
+        const ringT = (nowMs % 1400) / 1400;
+        ctx.save();
+        ctx.globalAlpha = (1 - ringT) * 0.35;
+        ctx.beginPath();
+        ctx.arc(cx, cy, r + ringT * 10, 0, Math.PI * 2);
+        ctx.fillStyle = '#FBBF24';
+        ctx.fill();
+        ctx.restore();
       }
 
-      drawBox(ctx, nx, ny, btnW, nh, { fill, stroke, lineWidth: isSelected || isCritical ? 1.4 : 1 });
+      if (isPressed) {
+        ctx.translate(cx, cy + 2);
+        ctx.scale(0.88, 0.88);
+        ctx.translate(-cx, -cy);
+      }
 
-      // Status dot
+      // Outer dark contrast ring
       ctx.beginPath();
-      ctx.arc(nx + 9, ny + nh * 0.5, 2.8, 0, Math.PI * 2);
-      ctx.fillStyle = dotColor;
+      ctx.arc(cx, cy, r + 2, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(20, 24, 32, 0.78)';
       ctx.fill();
 
-      ctx.textAlign = 'left';
-      ctx.fillStyle = fg;
-      ctx.font = `600 10.5px ${FONT_FAMILY}`;
-      ctx.fillText(CONTROL_NODE_LABELS[nodeId], nx + 16, ny + nh * 0.5);
+      // Amber-orange gradient circle
+      const grad = ctx.createLinearGradient(cx, cy - r, cx, cy + r);
+      grad.addColorStop(0, isPressed ? '#FDE047' : '#FBBF24');
+      grad.addColorStop(0.55, '#F59E0B');
+      grad.addColorStop(1, '#EA580C');
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fillStyle = grad;
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = isPressed ? '#FEFCE8' : 'rgba(254, 243, 199, 0.95)';
+      ctx.stroke();
 
-      // Bottom strain progress bar
-      if (isCritical || isElevated) {
-        ctx.fillStyle = isCritical ? '#F87171' : '#FB923C';
-        ctx.fillRect(nx + 1, ny + nh - 2.5, (btnW - 2) * strain, 2);
+      drawWxIcon(ctx, 'hand', cx, cy - 10, 12, INK);
+      ctx.textAlign = 'center';
+      ctx.fillStyle = INK;
+      ctx.font = `800 11px ${FONT_FAMILY}`;
+      ctx.fillText('松手', cx, cy + 4);
+      ctx.fillStyle = 'rgba(20, 24, 32, 0.82)';
+      ctx.font = `700 9px ${FONT_FAMILY}`;
+      ctx.fillText(CONTROL_NODE_LABELS[selectedLimbId], cx, cy + 16);
+      ctx.restore();
+
+      if (!engine.isDraggingLimb) {
+        this.dockHitTargets.push({
+          id: 'hud-floating-release',
+          kind: 'release',
+          limbId: selectedLimbId,
+          x: cx - r - 10,
+          y: cy - r - 10,
+          w: (r + 10) * 2,
+          h: (r + 10) * 2,
+        });
+      }
+    }
+
+    // 2. Compact Dual-Thumb Semicircular Control Arc (Centered at Bottom)
+    const SEMICIRCLE_ORDER: Record<ControlNodeId, number> = {
+      leftFoot: 0,
+      leftHand: 1,
+      pelvis: 2,
+      rightHand: 3,
+      rightFoot: 4,
+    };
+    const orderedNodes = hasNodeGroup
+      ? [...displayControlNodes].sort((a, b) => SEMICIRCLE_ORDER[a] - SEMICIRCLE_ORDER[b])
+      : [];
+
+    type ArcItem =
+      | { kind: 'node'; nodeId: ControlNodeId }
+      | { kind: 'release'; limbId: LimbId }
+      | { kind: 'recenter' };
+
+    const arcItems: ArcItem[] = orderedNodes.map((nodeId) => ({ kind: 'node', nodeId }));
+    if (showInlineReleaseBtn && selectedLimbId) {
+      arcItems.push({ kind: 'release', limbId: selectedLimbId });
+    }
+    if (showRecenterBtn) {
+      arcItems.push({ kind: 'recenter' });
+    }
+    const arcCount = arcItems.length;
+    if (arcCount === 0) return;
+
+    const arcStepX =
+      arcCount <= 2 ? 48 : arcCount === 3 ? 44 : arcCount === 4 ? 42 : arcCount === 5 ? 40 : 38;
+    const arcDomeLift =
+      arcCount <= 1 ? 0 : arcCount === 2 ? 5 : arcCount === 3 ? 14 : arcCount === 4 ? 16 : 20;
+    const arcHalfSpan = ((arcCount - 1) * arcStepX) / 2;
+    const arcWidth = Math.min(w - 116, Math.max(arcCount === 1 ? 68 : 112, Math.round(arcHalfSpan * 2 + 54)));
+    const arcHeight = Math.round(arcDomeLift + (arcCount === 1 ? 50 : 46));
+    const clampedHalfSpan = Math.min(arcHalfSpan, Math.max(0, (arcWidth - 48) * 0.5));
+
+    const domeX = Math.round((w - arcWidth) * 0.5);
+    const domeBottomY = h - bottomSafe;
+    const domeY = domeBottomY - arcHeight;
+    const domeTopR = Math.round(Math.min(arcWidth * 0.5, arcHeight));
+
+    // Semicircular dark frosted dome backdrop
+    ctx.save();
+    traceSafeRoundRect(ctx, domeX, domeY, arcWidth, arcHeight, [domeTopR, domeTopR, 6, 6]);
+    ctx.fillStyle = 'rgba(16, 20, 28, 0.84)';
+    ctx.fill();
+    ctx.lineWidth = hasPendingTapHold ? 1.5 : 1;
+    ctx.strokeStyle = hasPendingTapHold
+      ? 'rgba(252, 211, 77, 0.85)'
+      : 'rgba(255, 255, 255, 0.18)';
+    ctx.stroke();
+    ctx.restore();
+
+    const dialR = arcCount >= 5 ? 18 : 19;
+
+    arcItems.forEach((item, idx) => {
+      const t = arcCount <= 1 ? 0 : (idx / (arcCount - 1)) * 2 - 1;
+      const cx = Math.round(w * 0.5 + t * clampedHalfSpan);
+      const liftY =
+        arcCount <= 1 ? 0 : arcCount === 2 ? 4 : Math.round(arcDomeLift * (1 - t * t));
+      const cy = domeBottomY - dialR - 4 - liftY;
+
+      if (item.kind === 'node') {
+        const nodeId = item.nodeId;
+        const isPelvis = nodeId === 'pelvis';
+        const isSelected = engine.selectedControlNode === nodeId;
+        const isPressed =
+          this.dockPressState?.kind === 'node' && this.dockPressState.nodeId === nodeId;
+        const limb = !isPelvis ? climber.limbs[nodeId as LimbId] : null;
+        const strain = limb ? Math.max(0, Math.min(1, limb.strain)) : 0;
+        const isCritical = !isPelvis && strain >= LIMB_STRAIN_CRITICAL;
+        const isElevated = !isPelvis && !isCritical && strain >= LIMB_STRAIN_ELEVATED;
+
+        let fill = 'rgba(22, 27, 37, 0.94)';
+        let stroke = 'rgba(255, 255, 255, 0.24)';
+        let fg = '#F1F5F9';
+        const dotColor = isPelvis
+          ? '#38BDF8'
+          : hasPendingTapHold
+            ? '#FCD34D'
+            : isCritical
+              ? '#FCA5A5'
+              : isElevated
+                ? '#FB923C'
+                : limb && limb.holdId === null
+                  ? '#7DD3FC'
+                  : '#FCD34D';
+
+        if (hasPendingTapHold) {
+          fill = 'rgba(245, 158, 11, 0.28)';
+          stroke = 'rgba(252, 211, 77, 0.9)';
+          fg = '#FFFBEB';
+        } else if (isCritical) {
+          fill = `rgba(185, 28, 28, ${0.42 + pulse * 0.28})`;
+          stroke = isSelected ? '#FCD34D' : '#F87171';
+          fg = '#FEF2F2';
+        } else if (isSelected) {
+          fill = isPelvis
+            ? 'rgba(14, 165, 233, 0.36)'
+            : isElevated
+              ? 'rgba(249, 115, 22, 0.36)'
+              : 'rgba(245, 158, 11, 0.34)';
+          stroke = isPelvis ? '#7DD3FC' : isElevated ? '#FDBA74' : '#FCD34D';
+          fg = '#FFFBEB';
+        } else if (isElevated) {
+          fill = 'rgba(124, 45, 18, 0.72)';
+          stroke = 'rgba(251, 146, 60, 0.7)';
+          fg = '#FFEDD5';
+        }
+
+        ctx.save();
+        if (isPressed) {
+          ctx.translate(cx, cy);
+          ctx.scale(0.9, 0.9);
+          ctx.translate(-cx, -cy);
+        }
+        ctx.beginPath();
+        ctx.arc(cx, cy, dialR, 0, Math.PI * 2);
+        ctx.fillStyle = fill;
+        ctx.fill();
+        ctx.lineWidth = isSelected || isCritical || hasPendingTapHold ? 1.6 : 1.1;
+        ctx.strokeStyle = stroke;
+        ctx.stroke();
+
+        // Top status dot
+        ctx.beginPath();
+        ctx.arc(cx, cy - 9, isCritical ? 3 : 2.3, 0, Math.PI * 2);
+        ctx.fillStyle = dotColor;
+        ctx.fill();
+
+        // Node label
+        ctx.textAlign = 'center';
+        ctx.fillStyle = fg;
+        ctx.font = `700 10px ${FONT_FAMILY}`;
+        ctx.fillText(CONTROL_NODE_LABELS[nodeId], cx, cy + 2);
+
+        // Mini strain hairline
+        if (isCritical || isElevated) {
+          const sw = 16;
+          ctx.fillStyle = 'rgba(0, 0, 0, 0.5)';
+          ctx.fillRect(cx - sw * 0.5, cy + 10, sw, 2);
+          ctx.fillStyle = isCritical ? '#F87171' : '#FB923C';
+          ctx.fillRect(cx - sw * 0.5, cy + 10, sw * strain, 2);
+        }
+        ctx.restore();
+
+        // Expanded hitbox (+5px apron) registered for both tap & slide-out drag!
+        this.dockHitTargets.push({
+          id: `arc-node-${nodeId}`,
+          kind: 'node',
+          nodeId,
+          x: cx - dialR - 5,
+          y: cy - dialR - 5,
+          w: (dialR + 5) * 2,
+          h: (dialR + 5) * 2,
+        });
+        return;
       }
 
-      this.addHit(`ovl-${nodeId}`, nx, ny - 4, btnW, nh + 8, () => engine.selectControlNode(nodeId));
-      nx += btnW + gap;
-    }
+      if (item.kind === 'release') {
+        const relR = arcCount === 1 ? 22 : dialR;
+        const isPressed =
+          this.floatingReleasePress !== null && !this.floatingReleasePress.cancelled;
+        ctx.save();
+        if (isPressed) {
+          ctx.translate(cx, cy);
+          ctx.scale(0.9, 0.9);
+          ctx.translate(-cx, -cy);
+        }
+        const grad = ctx.createLinearGradient(cx, cy - relR, cx, cy + relR);
+        grad.addColorStop(0, '#FBBF24');
+        grad.addColorStop(1, '#EA580C');
+        ctx.beginPath();
+        ctx.arc(cx, cy, relR, 0, Math.PI * 2);
+        ctx.fillStyle = grad;
+        ctx.fill();
+        ctx.lineWidth = 1.6;
+        ctx.strokeStyle = 'rgba(254, 243, 199, 0.92)';
+        ctx.stroke();
 
-    if (recenterW > 0) {
-      drawBox(ctx, nx, ny, recenterW, nh, {
-        fill: 'rgba(8, 47, 73, 0.72)',
-        stroke: 'rgba(56, 189, 248, 0.42)',
-        lineWidth: 1,
-      });
+        drawWxIcon(ctx, 'hand', cx, cy - 7, 11, INK);
+        ctx.textAlign = 'center';
+        ctx.fillStyle = INK;
+        ctx.font = `800 10px ${FONT_FAMILY}`;
+        ctx.fillText('松手', cx, cy + 7);
+        ctx.restore();
+
+        this.dockHitTargets.push({
+          id: 'arc-release',
+          kind: 'release',
+          limbId: item.limbId,
+          x: cx - relR - 6,
+          y: cy - relR - 6,
+          w: (relR + 6) * 2,
+          h: (relR + 6) * 2,
+        });
+        return;
+      }
+
+      // item.kind === 'recenter'
+      ctx.beginPath();
+      ctx.arc(cx, cy, dialR, 0, Math.PI * 2);
+      ctx.fillStyle = 'rgba(8, 47, 73, 0.86)';
+      ctx.fill();
+      ctx.lineWidth = 1.2;
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.6)';
+      ctx.stroke();
       ctx.textAlign = 'center';
       ctx.fillStyle = '#BAE6FD';
-      ctx.font = `600 10px ${FONT_FAMILY}`;
-      ctx.fillText('回中', nx + recenterW * 0.5, ny + nh * 0.5);
-      this.addHit('ovl-recenter', nx, ny - 4, recenterW, nh + 8, () => engine.recenterPelvis());
-    }
+      ctx.font = `700 10px ${FONT_FAMILY}`;
+      ctx.fillText('回中', cx, cy);
+      this.addHit('arc-recenter', cx - dialR - 4, cy - dialR - 4, (dialR + 4) * 2, (dialR + 4) * 2, () =>
+        engine.recenterPelvis()
+      );
+    });
   }
 
   // ==================== 5. 3-ACT SUMMIT CEREMONY (1:1 SummitOverlay.tsx) ====================
@@ -3195,15 +4140,11 @@ export class WxCanvasUI {
       if (introAlpha <= 0.01) return;
       ctx.save();
       ctx.globalAlpha = introAlpha;
-      ctx.shadowColor = 'rgba(0, 0, 0, 0.9)';
-      ctx.shadowBlur = 8;
       ctx.textAlign = 'center';
-      ctx.fillStyle = '#FEF3C7';
       ctx.font = `600 11px ${FONT_FAMILY}`;
-      ctx.fillText(`${engine.displayClimberName} · 已登峰顶`, w * 0.5, h - bottomSafe - 30);
-      ctx.fillStyle = '#FFFFFF';
+      drawShadowedText(ctx, `${engine.displayClimberName} · 已登峰顶`, w * 0.5, h - bottomSafe - 30, '#FEF3C7');
       ctx.font = `800 18px ${FONT_FAMILY}`;
-      ctx.fillText(route.name, w * 0.5, h - bottomSafe - 8);
+      drawShadowedText(ctx, route.name, w * 0.5, h - bottomSafe - 8, '#FFFFFF');
       ctx.restore();
       return;
     }
@@ -3231,10 +4172,9 @@ export class WxCanvasUI {
       ctx.fillStyle = '#CBD5E1';
       ctx.font = `500 11px ${FONT_FAMILY}`;
       ctx.fillText(
-        [route.realName, route.location].filter(Boolean).join(' · '),
+        truncateText(ctx, [route.realName, route.location].filter(Boolean).join(' · '), w - 36),
         w * 0.5,
-        topY + 44,
-        w - 36
+        topY + 44
       );
 
       // Centerpiece monograph
@@ -3356,13 +4296,13 @@ export class WxCanvasUI {
       ctx.fillRect(w * 0.5 - 32, midY + 46, 64, 1);
 
       ctx.fillStyle = '#FFFFFF';
-      ctx.font = `600 17px ${FONT_FAMILY}`;
-      ctx.fillText(quote.line1, w * 0.5, midY + 78, w - 36);
-      ctx.fillText(quote.line2, w * 0.5, midY + 108, w - 36);
+      ctx.font = `600 16px ${FONT_FAMILY}`;
+      ctx.fillText(truncateText(ctx, quote.line1, w - 36), w * 0.5, midY + 78);
+      ctx.fillText(truncateText(ctx, quote.line2, w - 36), w * 0.5, midY + 108);
 
       ctx.fillStyle = 'rgba(254, 243, 199, 0.85)';
       ctx.font = `500 11px ${FONT_FAMILY}`;
-      ctx.fillText(`— ${quote.footnote} —`, w * 0.5, midY + 140, w - 36);
+      ctx.fillText(truncateText(ctx, `— ${quote.footnote} —`, w - 36), w * 0.5, midY + 140);
       ctx.fillStyle = '#CBD5E1';
       ctx.fillText(`—— ${engine.displayClimberName}`, w * 0.5, midY + 162);
 
@@ -3758,7 +4698,7 @@ export class WxCanvasUI {
     // Header Metadata
     ctx.textAlign = 'left';
     ctx.fillStyle = CRIMSON;
-    ctx.font = `700 10.5px ${FONT_FAMILY}`;
+    ctx.font = `700 11px ${FONT_FAMILY}`;
     ctx.fillText(
       truncateText(
         ctx,
@@ -3773,7 +4713,8 @@ export class WxCanvasUI {
     ctx.fillStyle = INK;
     ctx.font = `800 22px ${FONT_FAMILY}`;
     ctx.fillText(isFreeSolo ? '徒手失手' : '失足脱手', cx, cy + 12);
-    const stW = ctx.measureText(stageInfo.label).width * 0.52 + 26;
+    ctx.font = `600 11px ${FONT_FAMILY}`;
+    const stW = ctx.measureText(stageInfo.label).width + 20;
     drawBox(ctx, cx + cw - stW, cy + 1, stW, 22, {
       fill: PAPER_ALT,
       stroke: 'rgba(20, 24, 32, 0.25)',
@@ -3781,7 +4722,6 @@ export class WxCanvasUI {
     });
     ctx.textAlign = 'center';
     ctx.fillStyle = '#334155';
-    ctx.font = `600 10.5px ${FONT_FAMILY}`;
     ctx.fillText(stageInfo.label, cx + cw - stW * 0.5, cy + 12);
     cy += 34;
 
@@ -3790,7 +4730,7 @@ export class WxCanvasUI {
     drawBox(ctx, cx, cy, cw, progBoxH, { fill: PAPER_ALT, stroke: INK, lineWidth: 1.8 });
     ctx.textAlign = 'left';
     ctx.fillStyle = INK;
-    ctx.font = `700 11.5px ${FONT_FAMILY}`;
+    ctx.font = `700 12px ${FONT_FAMILY}`;
     ctx.fillText('本次攀登进度', cx + 10, cy + 18);
     ctx.textAlign = 'right';
     ctx.fillStyle = ORANGE;
@@ -3841,10 +4781,10 @@ export class WxCanvasUI {
       const x0 = cx + idx * rcW;
       ctx.textAlign = 'left';
       ctx.fillStyle = SLATE_MUTED;
-      ctx.font = `500 9.5px ${FONT_FAMILY}`;
+      ctx.font = `500 10px ${FONT_FAMILY}`;
       ctx.fillText(c.k, x0, cy + 12);
       ctx.fillStyle = INK;
-      ctx.font = `700 11.5px ${MONO_FAMILY}`;
+      ctx.font = `700 12px ${MONO_FAMILY}`;
       ctx.fillText(c.v, x0, cy + 28);
     });
     ctx.fillStyle = '#CBD5E1';
@@ -3853,7 +4793,7 @@ export class WxCanvasUI {
 
     // Direct Diagnosis Card
     if (diag) {
-      ctx.font = `500 11.5px ${FONT_FAMILY}`;
+      ctx.font = `500 12px ${FONT_FAMILY}`;
       const dLines = measureWrappedLines(ctx, diag, cw - 18, 3);
       const dH = dLines.length * 16 + 26;
       drawBox(ctx, cx, cy, cw, dH, { fill: '#FEF2F2', stroke: '#FCA5A5', lineWidth: 1 });
@@ -3870,14 +4810,14 @@ export class WxCanvasUI {
     // Stage Coach Summary
     ctx.textAlign = 'left';
     ctx.fillStyle = '#334155';
-    ctx.font = `500 11.5px ${FONT_FAMILY}`;
+    ctx.font = `500 12px ${FONT_FAMILY}`;
     const sLines = measureWrappedLines(ctx, stageInfo.summary, cw, 3);
     cy = drawWrappedLines(ctx, sLines, cx, cy + 6, 16) + 10;
 
     // 2 Targeted Climbing Technique Advice Cards
     let tipMeasureH = 26;
     const renderedTips = tips.map((t) => {
-      ctx.font = `500 10.5px ${FONT_FAMILY}`;
+      ctx.font = `500 11px ${FONT_FAMILY}`;
       const lines = measureWrappedLines(ctx, t.detail, cw - 20, 3);
       tipMeasureH += 18 + lines.length * 15 + 6;
       return { title: t.title, lines };
@@ -3898,7 +4838,7 @@ export class WxCanvasUI {
       ctx.fillText(rt.title, cx + 10, ty);
       ty += 15;
       ctx.fillStyle = '#334155';
-      ctx.font = `500 10.5px ${FONT_FAMILY}`;
+      ctx.font = `500 11px ${FONT_FAMILY}`;
       ty = drawWrappedLines(ctx, rt.lines, cx + 10, ty, 15) + 6;
     }
     cy += tipMeasureH + 12;

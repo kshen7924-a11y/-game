@@ -14,11 +14,8 @@ import { soundEngine } from '../game/audio';
 import { ClimbingEngine } from '../game/engine/ClimbingEngine';
 import { getPlatformAdapter, platformNowMs } from '../platform/runtime';
 import { AssetRegistry } from '../visual/AssetRegistry';
-import {
-  hydrateWeChatDefaultWallArt,
-  hydrateWeChatSummitArt,
-  installWeChatArtRegistrationHook,
-} from './wxAssetLoader';
+import { preloadLobbyAssets } from '../visual/artPreloader';
+import { installWeChatArtRegistrationHook } from './wxAssetLoader';
 import { WxCanvasUI } from './wxCanvasUI';
 import { initWeChatRuntime } from './wxRuntime';
 import { WxTouch, WxTouchEvent } from './wxTypes';
@@ -68,9 +65,10 @@ engineRef = engine;
 const ui = new WxCanvasUI();
 uiRef = ui;
 
-// Non-blocking preload of the 11 wide mountain paintings + default granite wall for live Title cliff
-void hydrateWeChatSummitArt();
-void hydrateWeChatDefaultWallArt();
+// Stage 1 boot preload: download subpackages + decode splash poster, badges, banners & default granite cliff
+void preloadLobbyAssets((state) => {
+  ui.setBootLoadState(state);
+});
 
 function getTouchPointerId(touch: WxTouch, fallbackIndex: number): number {
   return typeof touch.identifier === 'number' && Number.isFinite(touch.identifier)
@@ -104,102 +102,147 @@ function flushPendingMoves(): void {
 }
 
 runtime.wx.onTouchStart((res: WxTouchEvent) => {
-  const list = res?.changedTouches ?? [];
-  const nowMs = platformNowMs();
-  for (let i = 0; i < list.length; i++) {
-    const t = list[i];
-    const pid = getTouchPointerId(t, i);
-    const x = t.clientX ?? t.pageX ?? 0;
-    const y = t.clientY ?? t.pageY ?? 0;
-    soundEngine.init();
-    if (ui.handleTouchStart(engine, pid, x, y, nowMs)) {
-      continue;
+  try {
+    const list = res?.changedTouches ?? [];
+    const nowMs = platformNowMs();
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      const pid = getTouchPointerId(t, i);
+      const x = t.clientX ?? t.pageX ?? 0;
+      const y = t.clientY ?? t.pageY ?? 0;
+      soundEngine.init();
+      if (ui.handleTouchStart(engine, pid, x, y, nowMs)) {
+        continue;
+      }
+      engine.onPointerDown({
+        pointerId: pid,
+        x,
+        y,
+        isTouch: true,
+        contactSize: extractContactSize(t),
+      });
     }
-    engine.onPointerDown({
-      pointerId: pid,
-      x,
-      y,
-      isTouch: true,
-      contactSize: extractContactSize(t),
-    });
+  } catch (err) {
+    if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+      console.warn('[WeChatGame] onTouchStart error:', err);
+    }
   }
 });
 
 runtime.wx.onTouchMove((res: WxTouchEvent) => {
-  const list = res?.changedTouches ?? [];
-  for (let i = 0; i < list.length; i++) {
-    const t = list[i];
-    pendingMoveByPointer.set(getTouchPointerId(t, i), t);
+  try {
+    const list = res?.changedTouches ?? [];
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      pendingMoveByPointer.set(getTouchPointerId(t, i), t);
+    }
+  } catch {
+    // Ignore malformed touch event
   }
 });
 
 runtime.wx.onTouchEnd((res: WxTouchEvent) => {
-  flushPendingMoves();
-  const list = res?.changedTouches ?? [];
-  for (let i = 0; i < list.length; i++) {
-    const t = list[i];
-    const pid = getTouchPointerId(t, i);
-    const x = t.clientX ?? t.pageX ?? 0;
-    const y = t.clientY ?? t.pageY ?? 0;
-    pendingMoveByPointer.delete(pid);
-    if (ui.handleTouchEnd(engine, pid, x, y)) {
-      continue;
+  try {
+    flushPendingMoves();
+    const list = res?.changedTouches ?? [];
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      const pid = getTouchPointerId(t, i);
+      const x = t.clientX ?? t.pageX ?? 0;
+      const y = t.clientY ?? t.pageY ?? 0;
+      pendingMoveByPointer.delete(pid);
+      if (ui.handleTouchEnd(engine, pid, x, y)) {
+        continue;
+      }
+      engine.onPointerUp({
+        pointerId: pid,
+        x,
+        y,
+        isTouch: true,
+        contactSize: extractContactSize(t),
+      });
     }
-    engine.onPointerUp({
-      pointerId: pid,
-      x,
-      y,
-      isTouch: true,
-      contactSize: extractContactSize(t),
-    });
+  } catch (err) {
+    if (typeof console !== 'undefined' && typeof console.warn === 'function') {
+      console.warn('[WeChatGame] onTouchEnd error:', err);
+    }
   }
 });
 
 runtime.wx.onTouchCancel((res: WxTouchEvent) => {
-  const list = res?.changedTouches ?? [];
-  for (let i = 0; i < list.length; i++) {
-    const t = list[i];
-    const pid = getTouchPointerId(t, i);
-    pendingMoveByPointer.delete(pid);
-    if (ui.handleTouchCancel(pid)) {
-      continue;
+  try {
+    const list = res?.changedTouches ?? [];
+    for (let i = 0; i < list.length; i++) {
+      const t = list[i];
+      const pid = getTouchPointerId(t, i);
+      pendingMoveByPointer.delete(pid);
+      if (ui.handleTouchCancel(engine, pid)) {
+        continue;
+      }
+      engine.onPointerCancel(pid);
     }
-    engine.onPointerCancel(pid);
+  } catch {
+    // Ignore
   }
 });
 
-// 60fps Main Game Loop
+// 60fps Main Game Loop with per-frame resilience so no transient quirk can freeze the screen
 const scheduleFrame: (cb: () => void) => number =
   typeof globalThis.requestAnimationFrame === 'function'
     ? (cb) => globalThis.requestAnimationFrame(cb)
     : (cb) => setTimeout(cb, 16) as unknown as number;
 
 let frameCounter = 0;
+let consecutiveErrors = 0;
+
+function syncViewportMetrics(): void {
+  const nextVp = getPlatformAdapter().getViewportMetrics();
+  const targetW = Math.round(nextVp.width * nextVp.dpr);
+  const targetH = Math.round(nextVp.height * nextVp.dpr);
+  if (
+    targetW > 0 &&
+    targetH > 0 &&
+    (runtime.mainCanvas.width !== targetW || runtime.mainCanvas.height !== targetH)
+  ) {
+    runtime.mainCanvas.width = targetW;
+    runtime.mainCanvas.height = targetH;
+  }
+  cachedViewport = nextVp;
+}
 
 function tick(): void {
   frameCounter += 1;
-  if (frameCounter % 60 === 0) {
-    const nextVp = getPlatformAdapter().getViewportMetrics();
-    const targetW = Math.round(nextVp.width * nextVp.dpr);
-    const targetH = Math.round(nextVp.height * nextVp.dpr);
-    if (runtime.mainCanvas.width !== targetW || runtime.mainCanvas.height !== targetH) {
-      runtime.mainCanvas.width = targetW;
-      runtime.mainCanvas.height = targetH;
+  try {
+    // Re-calibrate capsule/safeArea on early launch frames (iOS/Android settle ~150ms after boot) & periodically
+    if (frameCounter === 1 || frameCounter === 10 || frameCounter === 30 || frameCounter % 60 === 0) {
+      syncViewportMetrics();
     }
-    cachedViewport = nextVp;
+
+    flushPendingMoves();
+
+    const nowMs = platformNowMs();
+    // Reset canvas state defensively before each frame so no shadow/alpha/composite leaks across frames
+    runtime.ctx.setTransform(1, 0, 0, 1, 0, 0);
+    runtime.ctx.globalAlpha = 1;
+    runtime.ctx.globalCompositeOperation = 'source-over';
+    runtime.ctx.shadowBlur = 0;
+    runtime.ctx.shadowColor = 'rgba(0, 0, 0, 0)';
+
+    engine.stepAndRender(
+      runtime.ctx,
+      cachedViewport.width,
+      cachedViewport.height,
+      cachedViewport.dpr,
+      nowMs
+    );
+    ui.render(runtime.ctx, engine, cachedViewport, nowMs);
+    consecutiveErrors = 0;
+  } catch (err) {
+    consecutiveErrors += 1;
+    if (consecutiveErrors <= 3 && typeof console !== 'undefined' && typeof console.warn === 'function') {
+      console.warn('[WeChatGame] Frame error recovered:', err);
+    }
   }
-
-  flushPendingMoves();
-
-  const nowMs = platformNowMs();
-  engine.stepAndRender(
-    runtime.ctx,
-    cachedViewport.width,
-    cachedViewport.height,
-    cachedViewport.dpr,
-    nowMs
-  );
-  ui.render(runtime.ctx, engine, cachedViewport, nowMs);
 
   scheduleFrame(tick);
 }

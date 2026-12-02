@@ -49,14 +49,6 @@ interface TitleOverlayProps {
 }
 
 type HubTab = 'routes' | 'gear' | 'character' | 'badges';
-type TierFilter = 'all' | 'entry' | 'mid' | 'master';
-
-const TIER_FILTERS: { id: TierFilter; label: string }[] = [
-  { id: 'all', label: '全部' },
-  { id: 'entry', label: '启蒙·初级' },
-  { id: 'mid', label: '中级·高级' },
-  { id: 'master', label: '大师绝巅' },
-];
 
 const RANDOM_NAMES: Record<ClimberGender, string[]> = {
   male: ['林风', '陆沉', '顾川', '程远', '纪珩', '孤影'],
@@ -100,13 +92,6 @@ const LOADOUT_GEAR_WEIGHT_KG: Record<LoadoutId, string> = {
   heavy: '9.5',
   'free-solo': '0.4',
 };
-
-function matchesTierFilter(route: RouteConfig, filter: TierFilter): boolean {
-  if (filter === 'all') return true;
-  if (filter === 'entry') return route.tier <= 4;
-  if (filter === 'mid') return route.tier >= 5 && route.tier <= 8;
-  return route.tier >= 9;
-}
 
 function SkinHeadgearSvg({ skin }: { skin: ClimberSkinConfig }) {
   const headgear = skin.headgear ?? 'beanie';
@@ -457,7 +442,6 @@ export function TitleOverlay({
   onStart,
 }: TitleOverlayProps) {
   const [activeTab, setActiveTab] = useState<HubTab>('routes');
-  const [tierFilter, setTierFilter] = useState<TierFilter>('all');
   const [detailRoute, setDetailRoute] = useState<RouteConfig | null>(null);
   const [detailImgFailed, setDetailImgFailed] = useState(false);
 
@@ -476,9 +460,10 @@ export function TitleOverlay({
     []
   );
 
-  const filteredRoutes = useMemo(
-    () => ROUTES.filter((r) => matchesTierFilter(r, tierFilter)),
-    [tierFilter]
+  // Ordered strictly from easiest (tier 1) to hardest (tier 11) in a single-column vertical waterfall
+  const orderedRoutes = useMemo(
+    () => [...ROUTES].sort((a, b) => a.tier - b.tier),
+    []
   );
 
   const onsightCount = useMemo(
@@ -658,39 +643,19 @@ export function TitleOverlay({
         <div className="flex-1 overflow-y-auto p-3 sm:p-6">
           {activeTab === 'routes' && (
             <div className="space-y-4">
-              {/* Top Filter & Expedition Identity Strip */}
-              <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
-                <div className="flex items-center gap-1 bg-[#E7E2D6] p-1">
-                  {TIER_FILTERS.map((f) => {
-                    const active = tierFilter === f.id;
-                    return (
-                      <button
-                        key={f.id}
-                        type="button"
-                        onClick={() => setTierFilter(f.id)}
-                        className={`min-h-[34px] px-3 py-1 text-xs font-medium whitespace-nowrap shrink-0 transition-colors ${
-                          active
-                            ? 'bg-white text-[#141820] font-bold shadow-xs'
-                            : 'text-slate-600 hover:text-[#141820]'
-                        }`}
-                      >
-                        {f.label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-slate-600">
-                  <span className="truncate">
-                    当前出征：
-                    <strong className="font-semibold text-[#141820]">
-                      {displayName}（{genderLabel}）
-                    </strong>
-                    <span className="mx-1 text-slate-400">·</span>
-                    <span className={isFreeSolo ? 'font-bold text-[#B91C1C]' : 'font-medium text-[#141820]'}>
-                      {activeLoadout.label}
-                    </span>
+              {/* Expedition Identity Strip (no top tier filter bar — direct easy-to-hard waterfall) */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#141820]/15 pb-2.5 text-xs text-slate-600">
+                <span className="truncate">
+                  当前出征：
+                  <strong className="font-semibold text-[#141820]">
+                    {displayName}（{genderLabel}）
+                  </strong>
+                  <span className="mx-1.5 text-slate-400">·</span>
+                  <span className={isFreeSolo ? 'font-bold text-[#B91C1C]' : 'font-medium text-[#141820]'}>
+                    {activeLoadout.label}
                   </span>
+                </span>
+                <div className="flex items-center gap-2 shrink-0">
                   <button
                     type="button"
                     onClick={() => setActiveTab('gear')}
@@ -767,9 +732,9 @@ export function TitleOverlay({
                 </div>
               </button>
 
-              {/* Single-Column Route Preview List: One Route Per Row */}
-              <div className="space-y-2.5" role="list" aria-label="攀登线路列表">
-                {filteredRoutes.map((route) => {
+              {/* Single-Column Vertical Waterfall: Ordered Easy -> Hard (Tier 1..11) */}
+              <div className="space-y-3" role="list" aria-label="由易到难攀登线路瀑布流">
+                {orderedRoutes.map((route) => {
                   const isLastSelected = route.id === selectedRouteId;
                   const isDone = completedRoutes.has(route.id);
                   const isSoloCleared = freeSoloRoutes.has(route.id);
@@ -792,20 +757,20 @@ export function TitleOverlay({
                       type="button"
                       role="listitem"
                       onClick={() => handleOpenRouteDetail(route)}
-                      className={`group flex min-h-[82px] w-full items-center justify-between gap-3 border-2 px-3.5 py-3 text-left transition-all sm:gap-4 sm:px-4 ${
+                      className={`group flex min-h-[88px] w-full items-center justify-between gap-3 border-2 px-3.5 py-3.5 text-left transition-all sm:gap-4 sm:px-5 ${
                         isLastSelected
                           ? 'border-[#141820] bg-white shadow-[3px_3px_0px_#141820]'
                           : 'border-[#141820]/25 bg-[#EDE9DF] hover:border-[#141820] hover:bg-white hover:shadow-[3px_3px_0px_#141820]'
                       }`}
                     >
-                      {/* Left: Editorial Index + Route Medallion + Route Identity */}
+                      {/* Left: Editorial Index + Route Medallion + Large Route Identity */}
                       <div className="flex min-w-0 flex-1 items-center gap-3 sm:gap-4">
                         <span className="w-6 shrink-0 text-center font-mono-tabular text-xs font-bold text-slate-500">
                           {String(route.tier).padStart(2, '0')}
                         </span>
 
                         {routeBadge && (
-                          <div className="h-11 w-11 shrink-0">
+                          <div className="h-12 w-12 shrink-0 sm:h-13 sm:w-13">
                             <RouteMedallionEmblem
                               badge={routeBadge}
                               unlocked={isDone}
@@ -817,7 +782,7 @@ export function TitleOverlay({
 
                         <div className="min-w-0 flex-1">
                           <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                            <h2 className="font-display truncate text-base font-bold text-[#141820] sm:text-lg">
+                            <h2 className="font-display truncate text-[17px] font-bold leading-snug text-[#141820] sm:text-xl">
                               {route.name}
                             </h2>
                             {route.realName && (

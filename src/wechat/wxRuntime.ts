@@ -3,7 +3,9 @@ import {
   PlatformViewportMetrics,
   registerPlatformAdapter,
   setPlatformAppHidden,
+  traceSafeRoundRect,
 } from '../platform/runtime';
+import { wrapSafeWeChatAudioContext } from './wxAudioCompat';
 import { getWxApi, WxCanvas, WxMiniGameAPI } from './wxTypes';
 
 export interface WeChatRuntimeContext {
@@ -17,40 +19,76 @@ let activeWxRuntime: WeChatRuntimeContext | null = null;
 let wxAppHidden = false;
 
 function readWxViewport(wx: WxMiniGameAPI): PlatformViewportMetrics {
-  const win =
-    typeof wx.getWindowInfo === 'function'
-      ? wx.getWindowInfo()
-      : typeof wx.getSystemInfoSync === 'function'
-        ? wx.getSystemInfoSync()
-        : {
-            screenWidth: 390,
-            screenHeight: 844,
-            windowWidth: 390,
-            windowHeight: 844,
-            pixelRatio: 2,
-            statusBarHeight: 44,
-          };
+  let winInfo: ReturnType<NonNullable<WxMiniGameAPI['getWindowInfo']>> | null = null;
+  let sysInfo: ReturnType<NonNullable<WxMiniGameAPI['getSystemInfoSync']>> | null = null;
+  try {
+    if (typeof wx.getWindowInfo === 'function') {
+      winInfo = wx.getWindowInfo();
+    }
+  } catch {
+    // Fallback to getSystemInfoSync
+  }
+  try {
+    if (typeof wx.getSystemInfoSync === 'function') {
+      sysInfo = wx.getSystemInfoSync();
+    }
+  } catch {
+    // Ignore
+  }
 
-  const width = Math.max(320, win.windowWidth || win.screenWidth || 390);
-  const height = Math.max(480, win.windowHeight || win.screenHeight || 844);
-  const dpr = Math.min(2, Math.max(1, win.pixelRatio || 2));
+  const width = Math.max(
+    320,
+    Math.round(winInfo?.windowWidth || sysInfo?.windowWidth || winInfo?.screenWidth || sysInfo?.screenWidth || 390)
+  );
+  const height = Math.max(
+    480,
+    Math.round(winInfo?.windowHeight || sysInfo?.windowHeight || winInfo?.screenHeight || sysInfo?.screenHeight || 844)
+  );
+  const rawDpr = winInfo?.pixelRatio || sysInfo?.pixelRatio || 2;
+  const dpr = Math.min(2, Math.max(1, Number.isFinite(rawDpr) ? rawDpr : 2));
 
-  const safeAreaTop = win.safeArea?.top ?? win.statusBarHeight ?? 24;
-  const safeAreaBottom = win.safeArea ? Math.max(0, height - win.safeArea.bottom) : 16;
-  let capsuleRightInset = 96;
-  let capsuleBottom = safeAreaTop + 38;
-  let capsuleTop = safeAreaTop;
+  const safeArea = winInfo?.safeArea ?? sysInfo?.safeArea;
+  const statusBarH = Math.max(0, winInfo?.statusBarHeight ?? sysInfo?.statusBarHeight ?? 0);
+  const safeTopRaw = safeArea && Number.isFinite(safeArea.top) && safeArea.top > 0 ? safeArea.top : statusBarH;
+  const safeAreaTop = Math.max(20, Math.min(88, Math.round(safeTopRaw || 24)));
+
+  // Guard against cold-start frames where safeArea.bottom is missing or equal to 0
+  let safeAreaBottom = 0;
+  if (safeArea && Number.isFinite(safeArea.bottom) && safeArea.bottom > 0 && safeArea.bottom <= height) {
+    safeAreaBottom = Math.max(0, Math.round(height - safeArea.bottom));
+  } else if (height / width >= 1.92) {
+    // Tall notch/home-indicator devices fallback
+    safeAreaBottom = 20;
+  } else {
+    safeAreaBottom = 8;
+  }
+  safeAreaBottom = Math.min(48, safeAreaBottom);
+
+  let capsuleRightInset = 98;
+  let capsuleTop = safeAreaTop + 4;
+  let capsuleBottom = capsuleTop + 32;
 
   if (typeof wx.getMenuButtonBoundingClientRect === 'function') {
     try {
       const rect = wx.getMenuButtonBoundingClientRect();
-      if (rect && rect.height > 0 && rect.bottom > 0) {
-        capsuleRightInset = Math.max(0, width - rect.left + 8);
-        capsuleBottom = rect.bottom;
-        capsuleTop = rect.top;
+      if (
+        rect &&
+        Number.isFinite(rect.width) &&
+        Number.isFinite(rect.height) &&
+        Number.isFinite(rect.bottom) &&
+        Number.isFinite(rect.left) &&
+        rect.width >= 40 &&
+        rect.height >= 20 &&
+        rect.bottom > 0 &&
+        rect.left > 0 &&
+        rect.left < width
+      ) {
+        capsuleRightInset = Math.max(88, Math.min(148, Math.round(width - rect.left + 10)));
+        capsuleTop = Math.max(safeAreaTop, Math.round(rect.top));
+        capsuleBottom = Math.max(capsuleTop + 28, Math.round(rect.bottom));
       }
     } catch {
-      // Fallback to statusBarHeight
+      // Fallback to statusBarHeight estimate
     }
   }
 
@@ -67,8 +105,9 @@ function readWxViewport(wx: WxMiniGameAPI): PlatformViewportMetrics {
 }
 
 /**
- * Polyfills CanvasRenderingContext2D.roundRect when absent in WeChat DevTools or older native Canvas 2D engines.
- * Supports scalar radius and 1–4 element radius tuples per the HTML Canvas 2D specification.
+ * Unconditionally installs our deterministic `roundRect` helper on WeChat Canvas 2D contexts.
+ * Even when WeChat base libraries expose a native `roundRect`, several Android/iOS versions
+ * fail or misdraw when passed 4-corner radius arrays `[tl, tr, br, bl]`.
  */
 function roundRectPolyfill(
   this: CanvasRenderingContext2D,
@@ -78,60 +117,30 @@ function roundRectPolyfill(
   h: number,
   radii: number | number[] = 0
 ): void {
-  if (w < 0) {
-    x += w;
-    w = -w;
-  }
-  if (h < 0) {
-    y += h;
-    h = -h;
-  }
-  let tl = 0;
-  let tr = 0;
-  let br = 0;
-  let bl = 0;
-  if (typeof radii === 'number') {
-    tl = tr = br = bl = Math.max(0, radii);
-  } else if (Array.isArray(radii) && radii.length > 0) {
-    const r0 = Math.max(0, Number(radii[0]) || 0);
-    const r1 = radii.length > 1 ? Math.max(0, Number(radii[1]) || 0) : r0;
-    const r2 = radii.length > 2 ? Math.max(0, Number(radii[2]) || 0) : r0;
-    const r3 = radii.length > 3 ? Math.max(0, Number(radii[3]) || 0) : r1;
-    tl = r0;
-    tr = r1;
-    br = r2;
-    bl = r3;
-  }
-  const maxR = Math.min(w * 0.5, h * 0.5);
-  tl = Math.min(tl, maxR);
-  tr = Math.min(tr, maxR);
-  br = Math.min(br, maxR);
-  bl = Math.min(bl, maxR);
-
-  this.moveTo(x + tl, y);
-  this.lineTo(x + w - tr, y);
-  if (tr > 0) this.quadraticCurveTo(x + w, y, x + w, y + tr);
-  this.lineTo(x + w, y + h - br);
-  if (br > 0) this.quadraticCurveTo(x + w, y + h, x + w - br, y + h);
-  this.lineTo(x + bl, y + h);
-  if (bl > 0) this.quadraticCurveTo(x, y + h, x, y + h - bl);
-  this.lineTo(x, y + tl);
-  if (tl > 0) this.quadraticCurveTo(x, y, x + tl, y);
-  this.closePath();
+  traceSafeRoundRect(this, x, y, w, h, radii);
 }
 
 function ensureCanvasRoundRect(ctx: CanvasRenderingContext2D | null | undefined): void {
-  if (!ctx || typeof ctx.roundRect === 'function') return;
+  if (!ctx) return;
+  const anyCtx = ctx as unknown as {
+    roundRect?: typeof roundRectPolyfill;
+    __wxRoundRectSafe?: boolean;
+  };
+  if (anyCtx.__wxRoundRectSafe) return;
   try {
     const proto = Object.getPrototypeOf(ctx);
-    if (proto && typeof proto.roundRect !== 'function') {
+    if (proto && !proto.__wxRoundRectSafe) {
       proto.roundRect = roundRectPolyfill;
+      proto.__wxRoundRectSafe = true;
     }
   } catch {
     // Ignore read-only prototype
   }
-  if (typeof ctx.roundRect !== 'function') {
-    (ctx as unknown as { roundRect: typeof roundRectPolyfill }).roundRect = roundRectPolyfill;
+  try {
+    anyCtx.roundRect = roundRectPolyfill;
+    anyCtx.__wxRoundRectSafe = true;
+  } catch {
+    // Ignore read-only instance property
   }
 }
 
@@ -242,7 +251,7 @@ export function initWeChatRuntime(hooks?: {
     createWebAudioContext() {
       if (typeof wx.createWebAudioContext === 'function') {
         try {
-          return wx.createWebAudioContext();
+          return wrapSafeWeChatAudioContext(wx.createWebAudioContext());
         } catch {
           return null;
         }

@@ -63,16 +63,16 @@ export function computeDpiHitMetrics(params: {
   const overlapScale = Math.max(1.0, Math.min(1.36, 1 + (dynamicScale - 1) * 0.78));
 
   return {
-    limbRadius: Math.min(44, 30 * dynamicScale),
-    limbOverlapRadius: Math.min(36, 26 * overlapScale),
-    explicitLimbRadius: Math.min(50, 36 * dynamicScale),
-    explicitPelvisRadius: Math.min(56, 42 * dynamicScale),
-    pelvisRadius: Math.min(38, 26 * dynamicScale),
-    holdSnapRadius: Math.min(68, 54 * Math.min(1.22, dynamicScale)),
-    holdHoverRadius: Math.min(68, 54 * Math.min(1.22, dynamicScale)),
-    moveOutThreshold: Math.max(8, Math.min(12.5, 11.5 / Math.sqrt(dpiBoost))),
-    disambigThreshold: Math.max(6.5, Math.min(9.5, 8.8 / Math.sqrt(dpiBoost))),
-    anchorPenalty: 4,
+    limbRadius: Math.min(48, 33 * dynamicScale),
+    limbOverlapRadius: Math.min(38, 27 * overlapScale),
+    explicitLimbRadius: Math.min(54, 40 * dynamicScale),
+    explicitPelvisRadius: Math.min(62, 46 * dynamicScale),
+    pelvisRadius: Math.min(42, 30 * dynamicScale),
+    holdSnapRadius: Math.min(72, 58 * Math.min(1.22, dynamicScale)),
+    holdHoverRadius: Math.min(72, 58 * Math.min(1.22, dynamicScale)),
+    moveOutThreshold: Math.max(7.5, Math.min(12, 10.5 / Math.sqrt(dpiBoost))),
+    disambigThreshold: Math.max(6, Math.min(9, 8.2 / Math.sqrt(dpiBoost))),
+    anchorPenalty: 3.5,
     overlapAnchorPenalty: 6.5,
   };
 }

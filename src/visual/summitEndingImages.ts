@@ -11,6 +11,12 @@ import summitLotusTowerUrl from '../assets/images/summit_lotus_tower_17953254964
 import summitEigerNorthUrl from '../assets/images/summit_eiger_north_1795325496714.jpg';
 import summitMatterhornNorthUrl from '../assets/images/summit_matterhorn_north_1795325496381.jpg';
 import summitDawnWallUrl from '../assets/images/summit_dawn_wall_1795325496641.jpg';
+import splashAlpinePanoramaUrl from '../assets/images/splash_alpine_panorama_1796207372158.jpg';
+
+/**
+ * High-resolution alpine snow-mountain panorama poster for the Splash Screen ("开启攀登之旅").
+ */
+export const SPLASH_POSTER_IMAGE: string = splashAlpinePanoramaUrl;
 
 /**
  * Static ES-imported per-route wide summit paintings so Vite bundles and hashes

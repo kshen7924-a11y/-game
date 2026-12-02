@@ -1,4 +1,4 @@
-import { ClimberState, Hold, Ledge, LimbId, Vec2 } from './types';
+import { ClimberState, Hold, Ledge, LimbId, Piton, Vec2 } from './types';
 
 export const TORSO_HEIGHT = 44;
 export const SHOULDER_HALF_W = 13;
@@ -16,6 +16,22 @@ export const DYNO_EXTRA_REACH = 26;
 
 export function dist(a: Vec2, b: Vec2): number {
   return Math.hypot(a.x - b.x, a.y - b.y);
+}
+
+/**
+ * Determines whether any intact piton can protect/arrest a fall from (fallX, fallY).
+ * In Free-Solo mode, piton protection is never available.
+ */
+export function hasProtectivePiton(
+  pitons: Piton[],
+  fallX: number,
+  fallY: number,
+  isFreeSolo: boolean
+): boolean {
+  if (isFreeSolo) return false;
+  return pitons.some(
+    (p) => p.integrity > 0 && p.y <= fallY + 95 && Math.abs(p.x - fallX) < 120
+  );
 }
 
 /**
@@ -932,10 +948,19 @@ export function updateClimberPhysics(
     };
   }
 
+  const getAnchoredPos = (id: LimbId): Vec2 => {
+    const limb = climber.limbs[id];
+    if (limb.isDragging && limb.holdId) {
+      const h = holdsMap.get(limb.holdId);
+      if (h && !h.broken) return { x: h.x, y: h.y };
+    }
+    return limb.pos;
+  };
+
   // Stemming stance detection (wide two-foot spread >= 34px gives stability & rest bonus)
   const isStemming =
     anchoredFeet.length === 2 &&
-    Math.abs(climber.limbs.leftFoot.pos.x - climber.limbs.rightFoot.pos.x) >= 34;
+    Math.abs(getAnchoredPos('leftFoot').x - getAnchoredPos('rightFoot').x) >= 34;
   climber.isStemming = isStemming;
 
   // Shake-out detection: 1 hand deliberately released while at least 2 limbs (with feet) anchor
@@ -945,15 +970,6 @@ export function updateClimberPhysics(
     anchoredFeet.length >= 1 &&
     anchored.length >= 3;
   climber.isShakingOut = isShakingOut;
-
-  const getAnchoredPos = (id: LimbId): Vec2 => {
-    const limb = climber.limbs[id];
-    if (limb.isDragging && limb.holdId) {
-      const h = holdsMap.get(limb.holdId);
-      if (h && !h.broken) return { x: h.x, y: h.y };
-    }
-    return limb.pos;
-  };
 
   let sumX = 0;
   let sumY = 0;
@@ -1266,7 +1282,7 @@ export function updateClimberPhysics(
   const handSupport = anchoredHands.length;
   const highestFootY =
     anchoredFeet.length > 0
-      ? Math.min(...anchoredFeet.map((id) => climber.limbs[id].pos.y))
+      ? Math.min(...anchoredFeet.map((id) => getAnchoredPos(id).y))
       : climber.torsoPos.y + 60;
   const highFoot = highestFootY <= climber.torsoPos.y + 42;
 

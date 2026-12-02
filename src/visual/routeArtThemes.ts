@@ -937,6 +937,11 @@ export function buildRouteThemedHoldCanvas(
   baseImg: HTMLImageElement,
   theme: RouteArtTheme
 ): HTMLCanvasElement | null {
+  // WeChat native Canvas 2D has inconsistent `source-atop` alpha preservation on offscreen
+  // canvases (frequently turning transparent hold cutouts into solid tinted rectangles).
+  // Falling back to the original crisp transparent PNG cutout guarantees clean silhouettes.
+  if (isWeChatMiniGame()) return null;
+
   const w = getImageLikeWidth(baseImg);
   const h = getImageLikeHeight(baseImg);
   if (w <= 0 || h <= 0) return null;

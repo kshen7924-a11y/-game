@@ -308,6 +308,10 @@ export interface LimbDragState {
   limbId: LimbId;
   pointerId: number;
   isTouch?: boolean;
+  /** True when dragging via blank-area relative trackpad or bottom-dock press-and-slide-out */
+  isRelativePad?: boolean;
+  /** World position of the limb when a relative drag started */
+  limbStartWorldPos?: Vec2;
   originHoldId: string | null;
   startWorldPos: Vec2;
   targetPos: Vec2;
@@ -316,10 +320,16 @@ export interface LimbDragState {
   snappedHold: Hold | null;
   lastValidSnapHold?: Hold | null;
   lastValidSnapAtMs?: number;
+  lastReadyDynoHold?: Hold | null;
+  lastReadyDynoAtMs?: number;
   canGrab: boolean;
   estimatedLoad?: number;
   failReason: string | null;
   hasMovedOut: boolean;
+  /** True on mobile touch when dragging out to aim while keeping originHoldId physically anchored */
+  previewAnchored?: boolean;
+  /** True when the player pulls their finger back into the origin hold cancel zone */
+  inOriginCancelZone?: boolean;
 }
 
 export interface PelvisDragState {

@@ -426,8 +426,8 @@ export function resolveDirectionalLimbCandidate(
     const node = layout.limbs[id];
     let score = 0;
 
-    // 1. Proximity to the limb's fanned-out interactive handle
-    const handleDist = hypot2(startWorldPos, node.handle);
+    // 1. Proximity to the limb's true anatomical joint anchor (aligned 1:1 with rendered ring)
+    const handleDist = hypot2(startWorldPos, node.anchor);
     score += Math.max(0, 1.4 - handleDist / 28);
 
     // 2. Previously selected limb gets a gentle preference

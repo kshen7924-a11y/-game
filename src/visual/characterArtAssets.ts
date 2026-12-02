@@ -119,6 +119,7 @@ export interface DecodedCharacterArtPack {
   headVariantImgs: Partial<Record<CharacterHeadMood, HTMLImageElement | null>>;
   jointCapImgs: Partial<Record<CharacterJointCap, HTMLImageElement | null>>;
   readyCount: number;
+  settledCount: number;
   totalConfigured: number;
 }
 
@@ -308,8 +309,30 @@ AssetRegistry.subscribe((scope) => {
   }
 });
 
-function loadCharacterImage(url: string, onReady: (img: HTMLImageElement) => void): void {
-  loadPlatformImage(url, onReady);
+const characterDecodeListeners = new Set<() => void>();
+
+export function subscribeCharacterArtDecodeProgress(listener: () => void): () => void {
+  characterDecodeListeners.add(listener);
+  return () => {
+    characterDecodeListeners.delete(listener);
+  };
+}
+
+function loadCharacterImage(
+  url: string,
+  onReady: (img: HTMLImageElement) => void,
+  onSettled?: () => void
+): void {
+  loadPlatformImage(url, onReady, () => {
+    onSettled?.();
+    characterDecodeListeners.forEach((fn) => {
+      try {
+        fn();
+      } catch {
+        // Ignore
+      }
+    });
+  });
 }
 
 /**
@@ -387,6 +410,7 @@ export function getDecodedCharacterArtPack(
       headVariantImgs: {},
       jointCapImgs: {},
       readyCount: 0,
+      settledCount: 0,
       totalConfigured: 0,
     };
     decodedCache.set(cacheKey, pack);
@@ -396,6 +420,9 @@ export function getDecodedCharacterArtPack(
     loadingStarted.add(cacheKey);
     const target = pack;
     const def = target.definition;
+    const markSettled = () => {
+      target.settledCount += 1;
+    };
 
     if (def.boneParts) {
       (Object.entries(def.boneParts) as [CharacterBoneSlot, CharacterBoneSpriteSpec | undefined][]).forEach(
@@ -403,10 +430,14 @@ export function getDecodedCharacterArtPack(
           if (!spec?.url) return;
           target.totalConfigured += 1;
           target.boneImgs[slot] = null;
-          loadCharacterImage(spec.url, (img) => {
-            target.boneImgs[slot] = img;
-            target.readyCount += 1;
-          });
+          loadCharacterImage(
+            spec.url,
+            (img) => {
+              target.boneImgs[slot] = img;
+              target.readyCount += 1;
+            },
+            markSettled
+          );
         }
       );
     }
@@ -421,10 +452,14 @@ export function getDecodedCharacterArtPack(
         if (!spec?.url) return;
         target.totalConfigured += 1;
         target.anchorImgs[slot] = null;
-        loadCharacterImage(spec.url, (img) => {
-          target.anchorImgs[slot] = img;
-          target.readyCount += 1;
-        });
+        loadCharacterImage(
+          spec.url,
+          (img) => {
+            target.anchorImgs[slot] = img;
+            target.readyCount += 1;
+          },
+          markSettled
+        );
       });
     }
 
@@ -438,10 +473,14 @@ export function getDecodedCharacterArtPack(
         if (!spec?.url) return;
         target.totalConfigured += 1;
         target.handVariantImgs[pose] = null;
-        loadCharacterImage(spec.url, (img) => {
-          target.handVariantImgs[pose] = img;
-          target.readyCount += 1;
-        });
+        loadCharacterImage(
+          spec.url,
+          (img) => {
+            target.handVariantImgs[pose] = img;
+            target.readyCount += 1;
+          },
+          markSettled
+        );
       });
     }
 
@@ -455,10 +494,14 @@ export function getDecodedCharacterArtPack(
         if (!spec?.url) return;
         target.totalConfigured += 1;
         target.headVariantImgs[mood] = null;
-        loadCharacterImage(spec.url, (img) => {
-          target.headVariantImgs[mood] = img;
-          target.readyCount += 1;
-        });
+        loadCharacterImage(
+          spec.url,
+          (img) => {
+            target.headVariantImgs[mood] = img;
+            target.readyCount += 1;
+          },
+          markSettled
+        );
       });
     }
 
@@ -472,10 +515,14 @@ export function getDecodedCharacterArtPack(
         if (!spec?.url) return;
         target.totalConfigured += 1;
         target.jointCapImgs[joint] = null;
-        loadCharacterImage(spec.url, (img) => {
-          target.jointCapImgs[joint] = img;
-          target.readyCount += 1;
-        });
+        loadCharacterImage(
+          spec.url,
+          (img) => {
+            target.jointCapImgs[joint] = img;
+            target.readyCount += 1;
+          },
+          markSettled
+        );
       });
     }
   }

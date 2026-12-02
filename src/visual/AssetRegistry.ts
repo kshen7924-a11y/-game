@@ -55,6 +55,7 @@ import {
   DEFAULT_SNOW_RIDGE_WALLS,
 } from './defaultArtPackWeb';
 import { ROUTE_ART_THEMES } from './routeArtThemes';
+import { SPLASH_POSTER_IMAGE } from './summitEndingImages';
 
 /**
  * Canonical 10-slot semantic hold ordering synchronized with HOLD_SPRITE_SPECS[0..9].
@@ -155,6 +156,7 @@ export function createDefaultArtAssetManifest(): ArtAssetManifest {
     badges: {},
     worldProps: {},
     ui: {
+      splashPoster: SPLASH_POSTER_IMAGE || undefined,
       loadoutIcons: {},
       hudIcons: {},
       ratingStamps: {},
@@ -793,7 +795,13 @@ class AssetRegistryStore {
   }
 
   getUiAssetPath(
-    key: 'titleLogo' | 'parchmentTexture' | 'dailyBanner' | 'dailyEmblem' | 'characterStageBackdrop'
+    key:
+      | 'splashPoster'
+      | 'titleLogo'
+      | 'parchmentTexture'
+      | 'dailyBanner'
+      | 'dailyEmblem'
+      | 'characterStageBackdrop'
   ): string | undefined {
     return this.manifest.ui[key];
   }

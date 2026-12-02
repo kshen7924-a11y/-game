@@ -199,6 +199,7 @@ class SoundEngine {
   private lastRockEchoAt = -10;
   private lastGearClinkAt = -10;
   private lastHarmonicAt = -30;
+  private lastHoldLockAt = -10;
   private currentAltM = 0;
 
   private get outputNode(): AudioNode | null {
@@ -206,113 +207,157 @@ class SoundEngine {
   }
 
   private connectWithPan(source: AudioNode, target: AudioNode, pan = 0): AudioNode {
-    if (
-      !this.ctx ||
-      Math.abs(pan) < 0.02 ||
-      typeof this.ctx.createStereoPanner !== 'function'
-    ) {
-      source.connect(target);
+    try {
+      if (
+        !this.ctx ||
+        Math.abs(pan) < 0.02 ||
+        typeof this.ctx.createStereoPanner !== 'function'
+      ) {
+        source.connect(target);
+        return source;
+      }
+      const panner = this.ctx.createStereoPanner();
+      panner.pan.value = Math.max(-0.82, Math.min(0.82, pan));
+      source.connect(panner);
+      panner.connect(target);
+      return panner;
+    } catch {
+      try {
+        source.connect(target);
+      } catch {
+        // Ignore degraded audio route
+      }
       return source;
     }
-    const panner = this.ctx.createStereoPanner();
-    panner.pan.value = Math.max(-0.82, Math.min(0.82, pan));
-    source.connect(panner);
-    panner.connect(target);
-    return panner;
   }
 
   private sendToEcho(node: AudioNode, sendAmount: number) {
     if (!this.ctx || !this.echoInput || sendAmount <= 0) return;
-    const send = this.ctx.createGain();
-    send.gain.value = sendAmount;
-    node.connect(send);
-    send.connect(this.echoInput);
+    try {
+      const send = this.ctx.createGain();
+      send.gain.value = sendAmount;
+      node.connect(send);
+      send.connect(this.echoInput);
+    } catch {
+      // Ignore echo send errors on degraded WebAudio devices
+    }
   }
 
   public init() {
     if (this.initialized) {
-      if (this.ctx && this.ctx.state === 'suspended') {
-        void this.ctx.resume();
+      try {
+        if (this.ctx && this.ctx.state === 'suspended') {
+          void this.ctx.resume?.();
+        }
+      } catch {
+        // Ignore resume errors
       }
       return;
     }
 
-    const createdCtx = getPlatformAdapter().createWebAudioContext();
-    if (!createdCtx) return;
+    try {
+      const createdCtx = getPlatformAdapter().createWebAudioContext();
+      if (!createdCtx) return;
 
-    this.ctx = createdCtx;
-    this.initialized = true;
+      this.ctx = createdCtx;
+      this.initialized = true;
 
-    const masterGain = this.ctx.createGain();
-    masterGain.gain.value = this.muted ? 0 : 0.96;
+      const masterGain = this.ctx.createGain();
+      masterGain.gain.value = this.muted ? 0 : 0.96;
 
-    // Master bus with gentle peak compression when supported (falls back cleanly on older WeChat runtimes)
-    if (typeof this.ctx.createDynamicsCompressor === 'function') {
-      try {
-        const compressor = this.ctx.createDynamicsCompressor();
-        compressor.threshold.value = -14;
-        compressor.knee.value = 18;
-        compressor.ratio.value = 4;
-        compressor.attack.value = 0.008;
-        compressor.release.value = 0.16;
+      // Master bus with gentle peak compression when supported (falls back cleanly on older WeChat runtimes)
+      if (typeof this.ctx.createDynamicsCompressor === 'function') {
+        try {
+          const compressor = this.ctx.createDynamicsCompressor();
+          compressor.threshold.value = -14;
+          compressor.knee.value = 18;
+          compressor.ratio.value = 4;
+          compressor.attack.value = 0.008;
+          compressor.release.value = 0.16;
 
-        masterGain.connect(compressor);
-        compressor.connect(this.ctx.destination);
-        this.compressor = compressor;
-      } catch {
+          masterGain.connect(compressor);
+          compressor.connect(this.ctx.destination);
+          this.compressor = compressor;
+        } catch {
+          masterGain.connect(this.ctx.destination);
+        }
+      } else {
         masterGain.connect(this.ctx.destination);
       }
-    } else {
-      masterGain.connect(this.ctx.destination);
+
+      this.masterGain = masterGain;
+
+      this.noiseBuffer = this.createBrownNoiseBuffer(3);
+      this.whiteNoiseBuffer = this.createWhiteNoiseBuffer(2);
+      this.setupSoundscapes();
+    } catch {
+      // Graceful silent fallback if host WebAudio throws during initialization
+      this.ctx = null;
+      this.masterGain = null;
+      this.initialized = true;
     }
-
-    this.masterGain = masterGain;
-
-    this.noiseBuffer = this.createBrownNoiseBuffer(3);
-    this.whiteNoiseBuffer = this.createWhiteNoiseBuffer(2);
-    this.setupSoundscapes();
   }
 
   private createBrownNoiseBuffer(seconds: number): AudioBuffer | null {
     if (!this.ctx) return null;
-    const bufferSize = Math.floor(this.ctx.sampleRate * seconds);
-    const buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
-    const data = buffer.getChannelData(0);
+    try {
+      const sr = Number.isFinite(this.ctx.sampleRate) && this.ctx.sampleRate >= 8000 ? this.ctx.sampleRate : 44100;
+      const bufferSize = Math.floor(sr * seconds);
+      const buffer = this.ctx.createBuffer(1, bufferSize, sr);
+      const data = buffer.getChannelData(0);
 
-    let lastOut = 0;
-    for (let i = 0; i < bufferSize; i++) {
-      const white = Math.random() * 2 - 1;
-      data[i] = (lastOut + 0.028 * white) / 1.028;
-      lastOut = data[i];
-      data[i] *= 2.5;
+      let lastOut = 0;
+      for (let i = 0; i < bufferSize; i++) {
+        const white = Math.random() * 2 - 1;
+        data[i] = (lastOut + 0.028 * white) / 1.028;
+        lastOut = data[i];
+        data[i] *= 2.5;
+      }
+      return buffer;
+    } catch {
+      return null;
     }
-    return buffer;
   }
 
   private createWhiteNoiseBuffer(seconds: number): AudioBuffer | null {
     if (!this.ctx) return null;
-    const bufferSize = Math.floor(this.ctx.sampleRate * seconds);
-    const buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < bufferSize; i++) {
-      data[i] = Math.random() * 2 - 1;
+    try {
+      const sr = Number.isFinite(this.ctx.sampleRate) && this.ctx.sampleRate >= 8000 ? this.ctx.sampleRate : 44100;
+      const bufferSize = Math.floor(sr * seconds);
+      const buffer = this.ctx.createBuffer(1, bufferSize, sr);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) {
+        data[i] = Math.random() * 2 - 1;
+      }
+      return buffer;
+    } catch {
+      return null;
     }
-    return buffer;
   }
 
   public suspendForBackground() {
     stopHaptic();
     if (!this.ctx || this.ctx.state !== 'running') return;
-    void this.ctx.suspend().catch(() => {
-      // Ignore suspend errors on restricted browsers
-    });
+    try {
+      const res = this.ctx.suspend?.();
+      if (res && typeof res.catch === 'function') {
+        void res.catch(() => {});
+      }
+    } catch {
+      // Ignore suspend errors on restricted browsers/Mini Games
+    }
   }
 
   public resumeFromBackground() {
     if (!this.initialized || !this.ctx || this.ctx.state !== 'suspended') return;
-    void this.ctx.resume().catch(() => {
+    try {
+      const res = this.ctx.resume?.();
+      if (res && typeof res.catch === 'function') {
+        void res.catch(() => {});
+      }
+    } catch {
       // Ignore autoplay resume errors until next user gesture
-    });
+    }
   }
 
   private setParamTarget(
@@ -322,14 +367,25 @@ class SoundEngine {
     timeConstant: number
   ) {
     if (!param) return;
-    if (typeof param.setTargetAtTime === 'function') {
-      param.setTargetAtTime(target, now, timeConstant);
-    } else if (typeof param.linearRampToValueAtTime === 'function') {
-      param.linearRampToValueAtTime(target, now + Math.max(0.05, timeConstant * 2));
-    } else if (typeof param.setValueAtTime === 'function') {
-      param.setValueAtTime(target, now);
-    } else {
-      param.value = target;
+    try {
+      const safeTarget = Number.isFinite(target) ? target : 0;
+      const safeNow = Number.isFinite(now) && now >= 0 ? now : 0;
+      const safeTc = Math.max(0.005, Number.isFinite(timeConstant) ? timeConstant : 0.05);
+      if (typeof param.setTargetAtTime === 'function') {
+        param.setTargetAtTime(safeTarget, safeNow, safeTc);
+      } else if (typeof param.linearRampToValueAtTime === 'function') {
+        param.linearRampToValueAtTime(safeTarget, safeNow + Math.max(0.05, safeTc * 2));
+      } else if (typeof param.setValueAtTime === 'function') {
+        param.setValueAtTime(safeTarget, safeNow);
+      } else {
+        param.value = safeTarget;
+      }
+    } catch {
+      try {
+        param.value = Number.isFinite(target) ? target : 0;
+      } catch {
+        // Ignore read-only AudioParam
+      }
     }
   }
 
@@ -369,6 +425,15 @@ class SoundEngine {
   }
 
   private setupSoundscapes() {
+    if (!this.ctx || !this.noiseBuffer || !this.outputNode) return;
+    try {
+      this.setupSoundscapesInner();
+    } catch {
+      // Gracefully degrade ambient soundscape on restricted WeChat audio engines while keeping SFX intact
+    }
+  }
+
+  private setupSoundscapesInner() {
     if (!this.ctx || !this.noiseBuffer || !this.outputNode) return;
     const out = this.outputNode;
 
@@ -1233,6 +1298,47 @@ class SoundEngine {
     gain.connect(out);
     osc.start(now);
     osc.stop(now + 0.042);
+  }
+
+  /**
+   * Crisp global magnetic hold-lock confirmation chime played when mobile limb drag
+   * enters an auto-snap highlighted hold lock range.
+   */
+  public playHoldLock(isDyno = false) {
+    if (this.muted || !this.ctx || !this.outputNode) return;
+    const now = this.ctx.currentTime;
+    if (now - this.lastHoldLockAt < 0.055) return;
+    this.lastHoldLockAt = now;
+
+    const out = this.outputNode;
+
+    // 1. Tactile latch click transient
+    const clickOsc = this.ctx.createOscillator();
+    const clickGain = this.ctx.createGain();
+    clickOsc.type = 'triangle';
+    clickOsc.frequency.setValueAtTime(isDyno ? 680 : 760, now);
+    clickOsc.frequency.exponentialRampToValueAtTime(isDyno ? 1040 : 980, now + 0.024);
+    clickGain.gain.setValueAtTime(0.068, now);
+    clickGain.gain.exponentialRampToValueAtTime(0.001, now + 0.032);
+    clickOsc.connect(clickGain);
+    clickGain.connect(out);
+    clickOsc.start(now);
+    clickOsc.stop(now + 0.036);
+
+    // 2. Clean rising confirmation harmonic so lock-in is unmistakable over alpine wind
+    const chimeStart = now + 0.02;
+    const chimeOsc = this.ctx.createOscillator();
+    const chimeGain = this.ctx.createGain();
+    chimeOsc.type = 'sine';
+    chimeOsc.frequency.setValueAtTime(isDyno ? 1046 : 1175, chimeStart);
+    chimeOsc.frequency.exponentialRampToValueAtTime(isDyno ? 1480 : 1318, chimeStart + 0.048);
+    chimeGain.gain.setValueAtTime(0.001, chimeStart);
+    chimeGain.gain.linearRampToValueAtTime(0.054, chimeStart + 0.008);
+    chimeGain.gain.exponentialRampToValueAtTime(0.001, chimeStart + 0.064);
+    chimeOsc.connect(chimeGain);
+    chimeGain.connect(out);
+    chimeOsc.start(chimeStart);
+    chimeOsc.stop(chimeStart + 0.07);
   }
 
   public playDynoReady() {

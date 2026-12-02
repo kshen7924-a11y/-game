@@ -428,13 +428,20 @@ const pendingPlatformImages = new Set<HTMLImageElement>();
  */
 export function loadPlatformImage(
   url: string | undefined | null,
-  onReady: (img: HTMLImageElement) => void
+  onReady: (img: HTMLImageElement) => void,
+  onSettled?: (ok: boolean) => void
 ): void {
-  if (!url || !url.trim()) return;
+  if (!url || !url.trim()) {
+    onSettled?.(false);
+    return;
+  }
   const isWx = isWeChatMiniGame();
   const normalizedUrl = isWx && url.startsWith('/subpackages/') ? url.slice(1) : url;
   const img = createPlatformImage();
-  if (!img) return;
+  if (!img) {
+    onSettled?.(false);
+    return;
+  }
   if (!isWx) {
     try {
       if ('decoding' in img) {
@@ -449,12 +456,21 @@ export function loadPlatformImage(
   const cleanup = () => {
     pendingPlatformImages.delete(img);
   };
+  const fail = () => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    onSettled?.(false);
+  };
   const finish = () => {
     if (settled) return;
     if (getImageLikeWidth(img) > 0 && getImageLikeHeight(img) > 0) {
       settled = true;
       cleanup();
       onReady(img);
+      onSettled?.(true);
+    } else {
+      fail();
     }
   };
   img.onload = () => {
@@ -465,13 +481,68 @@ export function loadPlatformImage(
     }
   };
   img.onerror = (err) => {
-    cleanup();
     if (isWx && typeof console !== 'undefined' && typeof console.warn === 'function') {
       console.warn('[WeChatArt] Image decode failed:', normalizedUrl, err);
     }
+    fail();
   };
   img.src = normalizedUrl;
   if (img.complete && getImageLikeWidth(img) > 0) {
     finish();
   }
+}
+
+/**
+ * Deterministic cross-platform rounded rectangle path helper.
+ * Works identically on Web and all WeChat Mini Game base libraries, supporting scalar
+ * or 1–4 corner radius arrays without relying on inconsistent native `ctx.roundRect`.
+ */
+export function traceSafeRoundRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  radii: number | number[] = 0
+): void {
+  if (w < 0) {
+    x += w;
+    w = -w;
+  }
+  if (h < 0) {
+    y += h;
+    h = -h;
+  }
+  let tl = 0;
+  let tr = 0;
+  let br = 0;
+  let bl = 0;
+  if (typeof radii === 'number') {
+    tl = tr = br = bl = Math.max(0, Number.isFinite(radii) ? radii : 0);
+  } else if (Array.isArray(radii) && radii.length > 0) {
+    const r0 = Math.max(0, Number(radii[0]) || 0);
+    const r1 = radii.length > 1 ? Math.max(0, Number(radii[1]) || 0) : r0;
+    const r2 = radii.length > 2 ? Math.max(0, Number(radii[2]) || 0) : r0;
+    const r3 = radii.length > 3 ? Math.max(0, Number(radii[3]) || 0) : r1;
+    tl = r0;
+    tr = r1;
+    br = r2;
+    bl = r3;
+  }
+  const maxR = Math.min(w * 0.5, h * 0.5);
+  tl = Math.min(tl, maxR);
+  tr = Math.min(tr, maxR);
+  br = Math.min(br, maxR);
+  bl = Math.min(bl, maxR);
+
+  ctx.moveTo(x + tl, y);
+  ctx.lineTo(x + w - tr, y);
+  if (tr > 0) ctx.quadraticCurveTo(x + w, y, x + w, y + tr);
+  ctx.lineTo(x + w, y + h - br);
+  if (br > 0) ctx.quadraticCurveTo(x + w, y + h, x + w - br, y + h);
+  ctx.lineTo(x + bl, y + h);
+  if (bl > 0) ctx.quadraticCurveTo(x, y + h, x, y + h - bl);
+  ctx.lineTo(x, y + tl);
+  if (tl > 0) ctx.quadraticCurveTo(x, y, x + tl, y);
+  ctx.closePath();
 }

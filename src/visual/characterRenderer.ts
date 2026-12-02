@@ -7,6 +7,7 @@ import {
   LimbId,
   Vec2,
 } from '../game/types';
+import { isWeChatMiniGame, traceSafeRoundRect } from '../platform/runtime';
 import {
   CharacterBoneSlot,
   CharacterHandPose,
@@ -776,6 +777,7 @@ export function renderClimberCharacter(
       { dist: 4.4, alpha: 0.14 * fxEdgeBlur, blur: 7 + fxEdgeBlur * 6 },
       { dist: 2.1, alpha: 0.22 * fxEdgeBlur, blur: 4 + fxEdgeBlur * 4 },
     ];
+    const isWx = isWeChatMiniGame();
     for (const step of echoSteps) {
       ctx.save();
       ctx.translate(
@@ -785,11 +787,13 @@ export function renderClimberCharacter(
       ctx.rotate(visLean);
       ctx.scale(fxScaleX, fxScaleY);
       ctx.globalAlpha = step.alpha;
-      ctx.shadowColor = rimColor;
-      ctx.shadowBlur = step.blur;
+      if (!isWx) {
+        ctx.shadowColor = rimColor;
+        ctx.shadowBlur = step.blur;
+      }
       ctx.fillStyle = skin.jacket;
       ctx.beginPath();
-      ctx.roundRect(-15.5, -24, 31, 45, 9);
+      traceSafeRoundRect(ctx, -15.5, -24, 31, 45, 9);
       ctx.fill();
       ctx.beginPath();
       ctx.arc(-visTwist * 1.8, -32.5, 10.2, 0, Math.PI * 2);
@@ -1078,14 +1082,14 @@ export function renderClimberCharacter(
     ctx.strokeStyle = INK;
     ctx.lineWidth = 1.8;
     ctx.beginPath();
-    ctx.roundRect(-effectivePackHalfW, -18.5, effectivePackHalfW * 2, effectivePackH, [5, 5, 7, 7]);
+    traceSafeRoundRect(ctx, -effectivePackHalfW, -18.5, effectivePackHalfW * 2, effectivePackH, [5, 5, 7, 7]);
     ctx.fill();
     ctx.stroke();
 
     // Pack shading & center seam
     ctx.fillStyle = 'rgba(15, 23, 42, 0.24)';
     ctx.beginPath();
-    ctx.roundRect(0, -17.5, packHalfW - 0.8, 24.5, [0, 4, 6, 0]);
+    traceSafeRoundRect(ctx, 0, -17.5, packHalfW - 0.8, 24.5, [0, 4, 6, 0]);
     ctx.fill();
 
     // Vertical compression / daisy-chain straps
@@ -1150,18 +1154,18 @@ export function renderClimberCharacter(
       ctx.fillStyle = '#D6D3D1';
       ctx.strokeStyle = INK;
       ctx.lineWidth = 1.6;
-      ctx.beginPath();
-      ctx.roundRect(-packHalfW - 2.6, 5.2, (packHalfW + 2.6) * 2, 6.2, 3.1);
-      ctx.fill();
-      ctx.stroke();
-      ctx.strokeStyle = skin.accent;
-      ctx.lineWidth = 1.8;
-      ctx.beginPath();
-      ctx.moveTo(-packHalfW * 0.5, 5.2);
-      ctx.lineTo(-packHalfW * 0.5, 11.4);
-      ctx.moveTo(packHalfW * 0.5, 5.2);
-      ctx.lineTo(packHalfW * 0.5, 11.4);
-      ctx.stroke();
+    ctx.beginPath();
+    traceSafeRoundRect(ctx, -packHalfW - 2.6, 5.2, (packHalfW + 2.6) * 2, 6.2, 3.1);
+    ctx.fill();
+    ctx.stroke();
+    ctx.strokeStyle = skin.accent;
+    ctx.lineWidth = 1.8;
+    ctx.beginPath();
+    ctx.moveTo(-packHalfW * 0.5, 5.2);
+    ctx.lineTo(-packHalfW * 0.5, 11.4);
+    ctx.moveTo(packHalfW * 0.5, 5.2);
+    ctx.lineTo(packHalfW * 0.5, 11.4);
+    ctx.stroke();
     } else if (packStyle === 'minimal-sling') {
       // Ultralight speed-climb diagonal daisy-chain accent & bungee cord
       ctx.strokeStyle = skin.accent;
@@ -1178,7 +1182,7 @@ export function renderClimberCharacter(
     ctx.strokeStyle = INK;
     ctx.lineWidth = 1.8;
     ctx.beginPath();
-    ctx.roundRect(-packHalfW - 1.2, -23.5, (packHalfW + 1.2) * 2, 7.2, 3.6);
+    traceSafeRoundRect(ctx, -packHalfW - 1.2, -23.5, (packHalfW + 1.2) * 2, 7.2, 3.6);
     ctx.fill();
     ctx.stroke();
 
@@ -1228,7 +1232,7 @@ export function renderClimberCharacter(
     ctx.strokeStyle = INK;
     ctx.lineWidth = 1.65;
     ctx.beginPath();
-    ctx.roundRect(-4.2, 0, 8.6, 10.6, [2, 2, 3.8, 3.8]);
+    traceSafeRoundRect(ctx, -4.2, 0, 8.6, 10.6, [2, 2, 3.8, 3.8]);
     ctx.fill();
     ctx.stroke();
     ctx.fillStyle = skin.accent;

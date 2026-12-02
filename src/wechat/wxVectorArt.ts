@@ -39,7 +39,9 @@ export type WxIconName =
   | 'user'
   | 'medal'
   | 'mountain'
-  | 'square';
+  | 'square'
+  | 'lean'
+  | 'hand';
 
 /**
  * Draws an image with CSS `object-cover` behavior inside (x, y, w, h) with configurable vertical focal point.
@@ -1784,6 +1786,46 @@ export function drawWxIcon(
       ctx.lineTo(r * 0.46, -r * 0.18);
       ctx.lineTo(r * 0.84, r * 0.64);
       ctx.closePath();
+      ctx.stroke();
+      break;
+    case 'lean':
+      // 4-way Move crosshair arrows (matches Lucide Move for CoM toggle)
+      ctx.beginPath();
+      ctx.moveTo(-r * 0.78, 0);
+      ctx.lineTo(r * 0.78, 0);
+      ctx.moveTo(0, -r * 0.78);
+      ctx.lineTo(0, r * 0.78);
+      // Arrowheads
+      ctx.moveTo(-r * 0.48, -r * 0.28);
+      ctx.lineTo(-r * 0.78, 0);
+      ctx.lineTo(-r * 0.48, r * 0.28);
+      ctx.moveTo(r * 0.48, -r * 0.28);
+      ctx.lineTo(r * 0.78, 0);
+      ctx.lineTo(r * 0.48, r * 0.28);
+      ctx.moveTo(-r * 0.28, -r * 0.48);
+      ctx.lineTo(0, -r * 0.78);
+      ctx.lineTo(r * 0.28, -r * 0.48);
+      ctx.moveTo(-r * 0.28, r * 0.48);
+      ctx.lineTo(0, r * 0.78);
+      ctx.lineTo(r * 0.28, r * 0.48);
+      ctx.stroke();
+      break;
+    case 'hand':
+      // Open palm / detach hand silhouette (matches Lucide Hand for release)
+      ctx.beginPath();
+      // Palm base
+      ctx.moveTo(-r * 0.46, r * 0.18);
+      ctx.lineTo(-r * 0.46, -r * 0.36);
+      ctx.moveTo(-r * 0.16, r * 0.08);
+      ctx.lineTo(-r * 0.16, -r * 0.68);
+      ctx.moveTo(r * 0.16, r * 0.08);
+      ctx.lineTo(r * 0.16, -r * 0.64);
+      ctx.moveTo(r * 0.46, r * 0.18);
+      ctx.lineTo(r * 0.46, -r * 0.42);
+      // Rounded palm cup
+      ctx.moveTo(-r * 0.56, r * 0.14);
+      ctx.quadraticCurveTo(-r * 0.52, r * 0.76, 0, r * 0.76);
+      ctx.quadraticCurveTo(r * 0.52, r * 0.76, r * 0.52, r * 0.14);
       ctx.stroke();
       break;
   }

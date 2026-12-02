@@ -17,6 +17,7 @@ import {
   dist,
   evaluateHoldGrab,
   getReachableHoldIds,
+  hasProtectivePiton,
   HIP_HALF_W,
   isDynoReachable,
   isStandingOnSpringHold,
@@ -91,7 +92,12 @@ import {
 } from '../../visual/summitSequence';
 import { resetWeatherTransition } from '../../visual/weatherTransitions';
 import { computeDpiHitMetrics } from './hitMetrics';
-import { computeCameraFramingProfile } from './cameraFraming';
+import {
+  CameraFramingProfile,
+  computeAdaptiveTouchAimOffset,
+  computeCameraFramingProfile,
+  MOBILE_TOUCH_GRAB_UPWARD_BIAS_CSS_PX,
+} from './cameraFraming';
 import { resolveLimbDragSnap, resolveTouchReleaseHold } from './touchAutoSnap';
 import {
   getRouteRoadbookKey,
@@ -134,6 +140,13 @@ export interface PitchBannerState {
   subtitle: string;
   isCrux?: boolean;
   index: number;
+}
+
+export interface MobileSnapLockState {
+  limbId: LimbId;
+  holdLabel: string;
+  isDyno: boolean;
+  side: 'left' | 'right';
 }
 
 const STYLE_RANK: Record<ClimbStyle, number> = {
@@ -517,6 +530,7 @@ export class ClimbingEngine {
   public overlappingControlNodes: ControlNodeId[] = [];
   public selectedControlNode: ControlNodeId | null = null;
   public overlapSelectorPulseSeq = 0;
+  public mobileSnapLock: MobileSnapLockState | null = null;
   public introActive = false;
   public introElapsedSec = 0;
   public weatherIncident: WeatherIncidentState | null = null;
@@ -551,6 +565,7 @@ export class ClimbingEngine {
   private explicitControlNode: ControlNodeId | null = null;
   private preferredPelvisSide: -1 | 1 = 1;
   private lastPelvisTapMs = 0;
+  private pendingTapHold: { hold: Hold; candidateLimbs: LimbId[]; expiresAtMs: number } | null = null;
   private pendingLimbDisambig: {
     pointerId: number;
     isTouch: boolean;
@@ -600,6 +615,14 @@ export class ClimbingEngine {
   private fallStartPos: Vec2 = { x: 0, y: 0 };
   private pointerDownPos: Vec2 | null = null;
   private peekPointerId: number | null = null;
+  private pendingRelativeLimb: {
+    pointerId: number;
+    limbId: LimbId;
+    isTouch: boolean;
+    startX: number;
+    startY: number;
+    startWorldPos: Vec2;
+  } | null = null;
   private activeLimbDrag: LimbDragState | null = null;
   private activePelvisDrag: PelvisDragState | null = null;
   private isDraggingPeek = false;
@@ -735,7 +758,18 @@ export class ClimbingEngine {
       .map((l) => Math.max(0, Math.min(1, -l.y / Math.max(1, this.world.mountainHeight))));
   }
 
+  public get pendingTapHoldCandidates(): LimbId[] {
+    if (!this.pendingTapHold) return [];
+    if (platformNowMs() > this.pendingTapHold.expiresAtMs) {
+      this.pendingTapHold = null;
+      return [];
+    }
+    return this.pendingTapHold.candidateLimbs;
+  }
+
   public restartCurrentRoute(): void {
+    this.mobileSnapLock = null;
+    this.pendingTapHold = null;
     this.startRoute(this.world.route);
   }
 
@@ -743,6 +777,14 @@ export class ClimbingEngine {
     this.paused = paused;
     if (paused) {
       this.lastFrameMs = 0;
+      // Release any in-flight drag cleanly on WeChat hide/audio interruption so limbs never stick
+      if (this.activeLimbDrag) {
+        this.onPointerCancel(this.activeLimbDrag.pointerId);
+      }
+      if (this.activePelvisDrag) {
+        this.onPointerCancel(this.activePelvisDrag.pointerId);
+      }
+      this.mobileSnapLock = null;
       stopHaptic();
     }
   }
@@ -1234,6 +1276,8 @@ export class ClimbingEngine {
     this.peekOffsetY = 0;
     this.hoverInfo = null;
     this.activeDragReason = null;
+    this.mobileSnapLock = null;
+    this.pendingTapHold = null;
     this.statusBanner = null;
     this.pitchBanner = null;
     this.dismissTacticalHint();
@@ -1250,6 +1294,8 @@ export class ClimbingEngine {
     this.isReadingRoute = next;
     this.dynoCharge = null;
     this.activePelvisDrag = null;
+    this.mobileSnapLock = null;
+    this.pendingTapHold = null;
     if (this.activeLimbDrag) {
       const dragged = this.climber.limbs[this.activeLimbDrag.limbId];
       dragged.isDragging = false;
@@ -1316,6 +1362,26 @@ export class ClimbingEngine {
   public selectControlNode(node: ControlNodeId): void {
     if (this.phase !== 'PLAYING' || this.isReadingRoute || this.introActive) return;
     if (this.climber.isFalling || this.climber.dynoFlight) return;
+    if (
+      this.pendingTapHold &&
+      platformNowMs() <= this.pendingTapHold.expiresAtMs &&
+      node !== 'pelvis' &&
+      this.pendingTapHold.candidateLimbs.includes(node)
+    ) {
+      const targetId = this.pendingTapHold.hold.id;
+      this.pendingTapHold = null;
+      const freshHold = this.holdsMap.get(targetId);
+      if (freshHold && !freshHold.broken) {
+        this.pelvisControlLocked = false;
+        this.explicitControlNode = null;
+        if (this.attemptGrabHold(node, freshHold)) {
+          this.selectLimb(null);
+          return;
+        }
+      }
+    } else if (this.pendingTapHold) {
+      this.pendingTapHold = null;
+    }
     soundEngine.playLimbTick();
     triggerHapticPreset('controlButton');
     if (node === 'pelvis') {
@@ -1548,7 +1614,7 @@ export class ClimbingEngine {
   private getCameraFramingProfile(
     width = this.viewportWidth,
     height = this.viewportHeight
-  ): { isPortraitMobile: boolean; zoom: number; baseCamLeadY: number } {
+  ): CameraFramingProfile {
     return computeCameraFramingProfile(width, height);
   }
 
@@ -1856,10 +1922,14 @@ export class ClimbingEngine {
     });
 
     this.reachableIds = getReachableHoldIds(climber, this.world.holds, null);
+    const framing = this.getCameraFramingProfile();
+    const respawnCamY = climber.torsoPos.y - framing.baseCamLeadY;
     this.camera.x = cpX * 0.72;
-    this.camera.y = cpY - 82;
+    this.camera.y = respawnCamY;
+    this.camera.zoom = framing.zoom;
     this.camera.targetX = cpX * 0.72;
-    this.camera.targetY = cpY - 82;
+    this.camera.targetY = respawnCamY;
+    this.camera.targetZoom = framing.zoom;
 
     this.phase = 'PLAYING';
     this.stallTimer = 0;
@@ -1913,20 +1983,35 @@ export class ClimbingEngine {
     const worldPos = this.screenToWorld(sx, sy);
     const climber = this.climber;
 
+    const selected = this.lockedLimb;
     const hitRadius = this.getHitMetrics(isTouch).holdHoverRadius;
     let closestHold: Hold | null = null;
-    let closestD = hitRadius;
+    let closestScore = Infinity;
     for (const h of this.world.holds) {
       if (h.broken) continue;
       const d = Math.hypot(h.x - worldPos.x, h.y - worldPos.y);
-      if (d < closestD) {
-        closestD = d;
+      if (d >= hitRadius) continue;
+      let score = d;
+      if (isTouch && !this.isReadingRoute) {
+        if (selected) {
+          if (evaluateHoldGrab(climber, selected, h).ok) {
+            score -= 20;
+          }
+        } else {
+          const anyReachable = LIMB_NODE_ORDER.some(
+            (id) => climber.limbs[id].holdId !== h.id && evaluateHoldGrab(climber, id, h).ok
+          );
+          if (anyReachable) {
+            score -= 16;
+          }
+        }
+      }
+      if (score < closestScore) {
+        closestScore = score;
         closestHold = h;
       }
     }
     if (!closestHold) return null;
-
-    const selected = this.lockedLimb;
     const showHints = hasHoldHintsEnabled(this.world.route);
     if (this.isReadingRoute && isRouteBookSupported(this.world.route)) {
       const curPins = this.betaPins;
@@ -2387,8 +2472,42 @@ export class ClimbingEngine {
       return;
     }
 
-    if (!this.lockedLimb) return;
+    if (!this.lockedLimb) {
+      const targetHold = info.hold;
+      const reachableLimbs = LIMB_NODE_ORDER.filter(
+        (id) => climber.limbs[id].holdId !== targetHold.id && evaluateHoldGrab(climber, id, targetHold).ok
+      );
+      if (reachableLimbs.length === 1) {
+        this.pendingTapHold = null;
+        this.attemptGrabHold(reachableLimbs[0], targetHold);
+        return;
+      }
+      if (reachableLimbs.length >= 2) {
+        this.pendingTapHold = {
+          hold: targetHold,
+          candidateLimbs: reachableLimbs,
+          expiresAtMs: platformNowMs() + 4800,
+        };
+        soundEngine.playLimbTick();
+        triggerHapticPreset('tick');
+        this.showBanner('多肢可达 · 点底栏选择抓握肢体', 1800);
+        return;
+      }
+      this.pendingTapHold = null;
+      const anyDynoHand = (['leftHand', 'rightHand'] as LimbId[]).some((id) =>
+        isValidHandDynoTarget(climber, this.holdsMap, id, targetHold)
+      );
+      soundEngine.playLimbTick();
+      this.showBanner(
+        anyDynoHand
+          ? '高点超出伸展 · 拖手瞄准长按蓄力跃抓'
+          : '四肢均够不到此点 · 先挪脚或调重心',
+        1400
+      );
+      return;
+    }
 
+    this.pendingTapHold = null;
     if (!info.reachable) {
       const limbLabel = climber.limbs[info.suggestedLimb].label;
       const showHints = hasHoldHintsEnabled(this.world.route);
@@ -2408,6 +2527,102 @@ export class ClimbingEngine {
     }
   }
 
+  // ==================== SEAMLESS DOCK PRESS-AND-SLIDE DRAG HANDOFF ====================
+
+  public startDockNodeDrag(
+    node: ControlNodeId,
+    pointerId: number,
+    screenX: number,
+    screenY: number
+  ): void {
+    soundEngine.init();
+    if (this.phase !== 'PLAYING' || this.isReadingRoute || this.introActive) return;
+    const climber = this.climber;
+    if (climber.isFalling || climber.dynoFlight) return;
+
+    this.pendingTapHold = null;
+    this.pendingLimbDisambig = null;
+    this.pendingRelativeLimb = null;
+    this.peekPointerId = null;
+    this.pointerDownPos = null;
+    this.isDraggingPeek = false;
+    this.mobileSnapLock = null;
+
+    const worldPos = this.screenToWorld(screenX, screenY);
+    if (node === 'pelvis') {
+      this.pelvisControlLocked = false;
+      this.explicitControlNode = null;
+      this.activeLimbDrag = null;
+      this.activePelvisDrag = {
+        pointerId,
+        startWorldPos: worldPos,
+        startOffset: { ...climber.pelvisOffset },
+      };
+      this.lastPelvisReachCalc = {
+        ms: 0,
+        x: climber.pelvisOffset.x,
+        y: climber.pelvisOffset.y,
+      };
+      this.selectedControlNode = 'pelvis';
+      soundEngine.playLimbTick();
+      triggerHapticPreset('controlButton');
+      return;
+    }
+
+    const limb = climber.limbs[node];
+    limb.isDragging = true;
+    this.activePelvisDrag = null;
+    this.pelvisControlLocked = false;
+    this.explicitControlNode = null;
+    this.activeLimbDrag = {
+      limbId: node,
+      pointerId,
+      isTouch: true,
+      isRelativePad: true,
+      previewAnchored: limb.holdId !== null,
+      limbStartWorldPos: { x: limb.pos.x, y: limb.pos.y },
+      originHoldId: limb.holdId,
+      startWorldPos: worldPos,
+      targetPos: { x: limb.pos.x, y: limb.pos.y },
+      rawFingerWorldPos: worldPos,
+      aimWorldPos: { x: limb.pos.x, y: limb.pos.y },
+      snappedHold: null,
+      canGrab: false,
+      failReason: null,
+      hasMovedOut: false,
+    };
+    this.selectLimb(node);
+    soundEngine.playLimbTick();
+    triggerHapticPreset('controlButton');
+  }
+
+  public moveDockNodeDrag(pointerId: number, screenX: number, screenY: number): void {
+    this.onPointerMove({
+      pointerId,
+      x: screenX,
+      y: screenY,
+      isTouch: true,
+    });
+  }
+
+  public endDockNodeDrag(
+    pointerId: number,
+    screenX: number,
+    screenY: number,
+    cancelled: boolean
+  ): void {
+    if (cancelled) {
+      this.onPointerCancel(pointerId);
+      return;
+    }
+    this.onPointerUp({
+      pointerId,
+      x: screenX,
+      y: screenY,
+      isTouch: true,
+    });
+  }
+
   // ==================== UNIFIED POINTER INPUT (100% PARITY WITH PC/WEB) ====================
 
   public onPointerDown(input: NormalizedPointerInput): void {
@@ -2425,10 +2640,20 @@ export class ClimbingEngine {
       return;
     }
 
+    if (
+      input.isTouch &&
+      (this.activeLimbDrag !== null ||
+        this.activePelvisDrag !== null ||
+        this.pendingLimbDisambig !== null)
+    ) {
+      return;
+    }
+
     const hitMetrics = this.getHitMetrics(input.isTouch, input.contactSize ?? 0);
     const worldPos = this.screenToWorld(input.x, input.y);
 
     const startLimbDrag = (hitLimb: LimbId) => {
+      this.pendingTapHold = null;
       const limb = climber.limbs[hitLimb];
       limb.isDragging = true;
       this.activeLimbDrag = {
@@ -2451,6 +2676,7 @@ export class ClimbingEngine {
     };
 
     const startPelvisDrag = () => {
+      this.pendingTapHold = null;
       this.activePelvisDrag = {
         pointerId: input.pointerId,
         startWorldPos: worldPos,
@@ -2476,24 +2702,25 @@ export class ClimbingEngine {
       this.overlappingControlNodes = handleLayout.hasOverlap ? handleLayout.overlappingNodes : [];
 
       const explicitNode = this.explicitControlNode;
+      const touchZoom = Math.max(0.6, this.camera.zoom || 1);
+      const touchBiasedWorldPos: Vec2 = input.isTouch
+        ? { x: worldPos.x, y: worldPos.y - MOBILE_TOUCH_GRAB_UPWARD_BIAS_CSS_PX / touchZoom }
+        : worldPos;
+      const touchDist = (pt: Vec2) =>
+        input.isTouch
+          ? Math.min(dist(worldPos, pt), dist(touchBiasedWorldPos, pt))
+          : dist(worldPos, pt);
 
-      // Priority 1: Precision bar explicit override
+      // Priority 1: Selected CoM ('重心') mode drags CoM 1:1 from anywhere on the canvas
       if (explicitNode === 'pelvis' || this.pelvisControlLocked) {
         if (!this.activePelvisDrag) {
-          const dPelvisHandle = dist(worldPos, handleLayout.pelvis.handle);
-          const dPelvisAnchor = dist(worldPos, handleLayout.pelvis.anchor);
-          if (Math.min(dPelvisHandle, dPelvisAnchor) <= hitMetrics.explicitPelvisRadius) {
-            this.explicitControlNode = null;
-            startPelvisDrag();
-            return;
-          }
+          this.explicitControlNode = null;
+          startPelvisDrag();
+          return;
         }
       } else if (explicitNode !== null && !this.activeLimbDrag && !this.pendingLimbDisambig) {
         const explicitLimbNode = handleLayout.limbs[explicitNode];
-        const dExplicit = Math.min(
-          dist(worldPos, explicitLimbNode.handle),
-          dist(worldPos, explicitLimbNode.anchor)
-        );
+        const dExplicit = touchDist(explicitLimbNode.anchor);
         if (dExplicit <= hitMetrics.explicitLimbRadius) {
           this.explicitControlNode = null;
           startLimbDrag(explicitNode);
@@ -2501,20 +2728,15 @@ export class ClimbingEngine {
         }
       }
 
-      // Priority 2: Direct on-character limb hitbox with dangling-limb-first overlap filter
+      // Priority 2: Direct on-character limb hitbox aligned 1:1 with rendered anatomical joint ring
       if (!this.activeLimbDrag && !this.pendingLimbDisambig) {
         const matched: { id: LimbId; effD: number; dHandle: number }[] = [];
         for (const id of LIMB_NODE_ORDER) {
           const node = handleLayout.limbs[id];
-          const dHandle = dist(worldPos, node.handle);
-          const dAnchor = dist(worldPos, node.anchor);
-          const anchorPenalty = node.overlapped
-            ? hitMetrics.overlapAnchorPenalty
-            : hitMetrics.anchorPenalty;
-          const effD = Math.min(dHandle, dAnchor + anchorPenalty);
+          const dAnchor = touchDist(node.anchor);
           const hitRadius = node.overlapped ? hitMetrics.limbOverlapRadius : hitMetrics.limbRadius;
-          if (effD < hitRadius) {
-            matched.push({ id, effD, dHandle });
+          if (dAnchor < hitRadius) {
+            matched.push({ id, effD: dAnchor, dHandle: dAnchor });
           }
         }
 
@@ -2542,7 +2764,7 @@ export class ClimbingEngine {
 
       // Priority 3: Direct pelvis / CoM drag reticle hitbox
       if (!this.activePelvisDrag) {
-        if (dist(worldPos, handleLayout.pelvis.handle) <= hitMetrics.pelvisRadius) {
+        if (touchDist(handleLayout.pelvis.handle) <= hitMetrics.pelvisRadius) {
           this.explicitControlNode = null;
           startPelvisDrag();
           return;
@@ -2559,15 +2781,20 @@ export class ClimbingEngine {
       return;
     }
 
-    if (this.pelvisControlLocked || this.explicitControlNode === 'pelvis') {
-      this.pelvisControlLocked = false;
-      this.explicitControlNode = null;
-      this.selectedControlNode = this.lockedLimb;
-    }
-
     this.peekPointerId = input.pointerId;
     this.pointerDownPos = { x: input.x, y: input.y };
     this.isDraggingPeek = false;
+    this.pendingRelativeLimb =
+      !this.isReadingRoute && input.isTouch && this.lockedLimb
+        ? {
+            pointerId: input.pointerId,
+            limbId: this.lockedLimb,
+            isTouch: input.isTouch,
+            startX: input.x,
+            startY: input.y,
+            startWorldPos: worldPos,
+          }
+        : null;
     this.hoverInfo = this.findHoldHover(input.x, input.y, input.isTouch);
     this.dynoCharge = null;
   }
@@ -2582,11 +2809,13 @@ export class ClimbingEngine {
         this.activeLimbDrag = null;
         this.activeDragReason = null;
       }
+      this.mobileSnapLock = null;
       (['leftHand', 'rightHand', 'leftFoot', 'rightFoot'] as LimbId[]).forEach((id) => {
         climber.limbs[id].isDragging = false;
       });
       this.activePelvisDrag = null;
       this.pendingLimbDisambig = null;
+      this.pendingRelativeLimb = null;
       this.dynoCharge = null;
       this.hoverInfo = null;
 
@@ -2752,57 +2981,77 @@ export class ClimbingEngine {
       const limb = climber.limbs[drag.limbId];
       const movedDist = dist(rawWorldPos, drag.startWorldPos);
 
+      const useTouchAssist = Boolean(drag.isTouch || input.isTouch);
+      drag.isTouch = useTouchAssist;
+
       if (!drag.hasMovedOut && movedDist > hitMetrics.moveOutThreshold) {
         drag.hasMovedOut = true;
         if (limb.holdId !== null) {
-          const otherAnchored = (['leftHand', 'rightHand', 'leftFoot', 'rightFoot'] as LimbId[]).filter(
-            (id) => id !== drag.limbId && climber.limbs[id].holdId !== null
-          );
-          const otherAnchoredHands = otherAnchored.filter((id) => climber.limbs[id].isHand);
-          const safeToDetach =
-            otherAnchored.length >= 2 && (otherAnchoredHands.length >= 1 || climber.isResting);
-          if (safeToDetach) {
-            limb.holdId = null;
-            const nowMs = platformNowMs();
-            const bodySpd = Math.hypot(preMoveVelX, preMoveVelY);
-            const impulseAtten = computeNonlinearRestitution(bodySpd, movedDist * 0.14, 0.65);
-            if (nowMs - this.lastPointerImpulseMs >= POINTER_IMPULSE_COOLDOWN_MS) {
-              this.lastPointerImpulseMs = nowMs;
-              const gatedDeltaX = Math.max(
-                -POINTER_IMPULSE_MAX_DELTA_X,
-                Math.min(POINTER_IMPULSE_MAX_DELTA_X, (limb.isLeft ? 3.5 : -3.5) * impulseAtten)
-              );
-              climber.torsoVel.y =
-                preMoveVelY > 0
-                  ? Math.min(POINTER_RELEASE_MAX_TORSO_VY, preMoveVelY * (1 - 0.35 * (1 - impulseAtten)))
-                  : 0;
-              climber.torsoVel.x = Math.max(-36, Math.min(36, preMoveVelX + gatedDeltaX));
-            }
+          if (useTouchAssist) {
+            drag.previewAnchored = true;
             this.reachableIds = getReachableHoldIds(climber, this.world.holds, drag.limbId);
           } else {
-            this.showBanner(
-              otherAnchoredHands.length === 0
-                ? '仅剩单手支撑 · 请直接拖到新岩点再松手，或先移另一只手'
-                : '仅剩 2 个支点 · 请直接拖到新岩点再松手，或先移动悬空肢体',
-              1600
+            const otherAnchored = (['leftHand', 'rightHand', 'leftFoot', 'rightFoot'] as LimbId[]).filter(
+              (id) => id !== drag.limbId && climber.limbs[id].holdId !== null
             );
+            const otherAnchoredHands = otherAnchored.filter((id) => climber.limbs[id].isHand);
+            const safeToDetach =
+              otherAnchored.length >= 2 && (otherAnchoredHands.length >= 1 || climber.isResting);
+            if (safeToDetach) {
+              limb.holdId = null;
+              const nowMs = platformNowMs();
+              const bodySpd = Math.hypot(preMoveVelX, preMoveVelY);
+              const impulseAtten = computeNonlinearRestitution(bodySpd, movedDist * 0.14, 0.65);
+              if (nowMs - this.lastPointerImpulseMs >= POINTER_IMPULSE_COOLDOWN_MS) {
+                this.lastPointerImpulseMs = nowMs;
+                const gatedDeltaX = Math.max(
+                  -POINTER_IMPULSE_MAX_DELTA_X,
+                  Math.min(POINTER_IMPULSE_MAX_DELTA_X, (limb.isLeft ? 3.5 : -3.5) * impulseAtten)
+                );
+                climber.torsoVel.y =
+                  preMoveVelY > 0
+                    ? Math.min(POINTER_RELEASE_MAX_TORSO_VY, preMoveVelY * (1 - 0.35 * (1 - impulseAtten)))
+                    : 0;
+                climber.torsoVel.x = Math.max(-36, Math.min(36, preMoveVelX + gatedDeltaX));
+              }
+              this.reachableIds = getReachableHoldIds(climber, this.world.holds, drag.limbId);
+            } else {
+              this.showBanner(
+                otherAnchoredHands.length === 0
+                  ? '仅剩单手支撑 · 请直接拖到新岩点再松手，或先移另一只手'
+                  : '仅剩 2 个支点 · 请直接拖到新岩点再松手，或先移动悬空肢体',
+                1600
+              );
+            }
           }
         }
       }
 
       const zoom = this.camera.zoom || 0.85;
+      const framing = this.getCameraFramingProfile();
       drag.rawFingerWorldPos = rawWorldPos;
-      // Anti-occlusion fingertip-upward lift on touch (0px on desktop mouse):
-      // smoothly ramps up to 72 CSS px above the finger pad, clamped cleanly below the top HUD safe band.
-      const liftRatio = input.isTouch ? Math.min(1, Math.max(0, (movedDist - 6) / 22)) : 0;
-      const desiredLiftCssPx = liftRatio * 72;
-      const safeTopCssY = Math.min(input.y, 76);
-      const effectiveLiftCssPx = input.isTouch
-        ? Math.max(0, Math.min(desiredLiftCssPx, input.y - safeTopCssY))
-        : 0;
+      const baseWorldPos: Vec2 =
+        drag.isRelativePad && drag.limbStartWorldPos
+          ? {
+              x: drag.limbStartWorldPos.x + (rawWorldPos.x - drag.startWorldPos.x),
+              y: drag.limbStartWorldPos.y + (rawWorldPos.y - drag.startWorldPos.y),
+            }
+          : rawWorldPos;
+      const adaptiveOffset: Vec2 = useTouchAssist
+        ? computeAdaptiveTouchAimOffset({
+            limbId: drag.limbId,
+            localPointerY: input.y,
+            viewportHeight: this.viewportHeight,
+            dragDeltaWorldY: rawWorldPos.y - drag.startWorldPos.y,
+            movedDistWorld: movedDist,
+            zoom,
+            baseLiftCssPx: framing.touchAimLiftCssPx,
+            isRelativePad: drag.isRelativePad,
+          })
+        : { x: 0, y: 0 };
       const aimWorldPos: Vec2 = {
-        x: rawWorldPos.x,
-        y: rawWorldPos.y - effectiveLiftCssPx / zoom,
+        x: baseWorldPos.x + adaptiveOffset.x,
+        y: baseWorldPos.y + adaptiveOffset.y,
       };
       drag.aimWorldPos = aimWorldPos;
 
@@ -2816,25 +3065,72 @@ export class ClimbingEngine {
         holds: this.world.holds,
         holdsMap: this.holdsMap,
         limbId: drag.limbId,
-        startWorldPos: drag.startWorldPos,
+        startWorldPos: drag.limbStartWorldPos ?? drag.startWorldPos,
         aimWorldPos,
         clampedPos,
+        rawFingerWorldPos: rawWorldPos,
+        isRelativePad: drag.isRelativePad,
         originHoldId: drag.originHoldId,
         hasMovedOut: drag.hasMovedOut,
-        isTouch: input.isTouch,
+        isTouch: useTouchAssist,
         snapRadius,
         prevSnapId,
         isValidHandDynoTarget,
       });
+      const wasInOriginCancel = Boolean(drag.inOriginCancelZone);
+      drag.inOriginCancelZone = snapRes.inOriginCancelZone;
+      if (snapRes.inOriginCancelZone) {
+        drag.lastValidSnapHold = null;
+        drag.lastValidSnapAtMs = undefined;
+        drag.lastReadyDynoHold = null;
+        drag.lastReadyDynoAtMs = undefined;
+        if (!wasInOriginCancel && prevSnapId !== null) {
+          soundEngine.playLimbTick();
+          triggerHapticPreset('tick');
+        }
+      }
       const closestHold = snapRes.hold;
       const closestEval = snapRes.evalRes;
 
+      const prevWasLockHighlighted = Boolean(
+        drag.snappedHold &&
+          (drag.canGrab || this.dynoCharge?.hold.id === drag.snappedHold.id)
+      );
       if (closestHold && closestEval) {
         const showHints = hasHoldHintsEnabled(this.world.route);
         const evalRes = closestEval;
-        if (prevSnapId !== closestHold.id && (showHints ? evalRes.ok : input.isTouch)) {
-          soundEngine.playLimbTick();
-          triggerHapticPreset('tick');
+        const dynoEligibleDrag = snapRes.dynoEligible;
+        const isLockHighlighted = (evalRes.ok || dynoEligibleDrag) && !snapRes.inOriginCancelZone;
+        if (useTouchAssist && isLockHighlighted) {
+          if (!prevWasLockHighlighted || prevSnapId !== closestHold.id) {
+            soundEngine.playHoldLock(dynoEligibleDrag);
+            triggerHapticPreset('tick');
+          }
+          const side: 'left' | 'right' =
+            drag.limbId === 'leftHand' || drag.limbId === 'leftFoot' ? 'right' : 'left';
+          const holdLabel = HOLD_LABELS[closestHold.type] ?? '岩点';
+          if (
+            !this.mobileSnapLock ||
+            this.mobileSnapLock.limbId !== drag.limbId ||
+            this.mobileSnapLock.holdLabel !== holdLabel ||
+            this.mobileSnapLock.isDyno !== dynoEligibleDrag ||
+            this.mobileSnapLock.side !== side
+          ) {
+            this.mobileSnapLock = {
+              limbId: drag.limbId,
+              holdLabel,
+              isDyno: dynoEligibleDrag,
+              side,
+            };
+          }
+        } else {
+          if (this.mobileSnapLock) {
+            this.mobileSnapLock = null;
+          }
+          if (prevSnapId !== closestHold.id && (showHints ? evalRes.ok : input.isTouch)) {
+            soundEngine.playLimbTick();
+            triggerHapticPreset('tick');
+          }
         }
         drag.snappedHold = closestHold;
         drag.canGrab = evalRes.ok;
@@ -2845,17 +3141,19 @@ export class ClimbingEngine {
           drag.lastValidSnapAtMs = platformNowMs();
         }
 
-        const dynoEligibleDrag = snapRes.dynoEligible;
-
         this.activeDragReason = !showHints || evalRes.ok || dynoEligibleDrag ? null : evalRes.reason;
 
         if (evalRes.ok) {
-          const magnetW = input.isTouch ? 0.88 : 0.75;
+          const magnetW = useTouchAssist ? 0.96 : 0.78;
           const magnetized = clampLimbTarget(climber, drag.limbId, {
             x: clampedPos.x * (1 - magnetW) + closestHold.x * magnetW,
             y: clampedPos.y * (1 - magnetW) + closestHold.y * magnetW,
           });
-          limb.pos = magnetized.clampedPos;
+          const smoothAlpha = useTouchAssist ? 0.72 : 0.78;
+          limb.pos = {
+            x: limb.pos.x + (magnetized.clampedPos.x - limb.pos.x) * smoothAlpha,
+            y: limb.pos.y + (magnetized.clampedPos.y - limb.pos.y) * smoothAlpha,
+          };
           this.dynoCharge = null;
         } else {
           limb.pos = clampedPos;
@@ -2894,7 +3192,22 @@ export class ClimbingEngine {
           worldPos: aimPos,
         };
       } else {
-        limb.pos = clampedPos;
+        if (this.mobileSnapLock) {
+          this.mobileSnapLock = null;
+        }
+        if (snapRes.inOriginCancelZone && drag.originHoldId) {
+          const originHold = this.holdsMap.get(drag.originHoldId);
+          if (originHold && !originHold.broken) {
+            limb.pos = {
+              x: limb.pos.x + (originHold.x - limb.pos.x) * 0.65,
+              y: limb.pos.y + (originHold.y - limb.pos.y) * 0.65,
+            };
+          } else {
+            limb.pos = clampedPos;
+          }
+        } else {
+          limb.pos = clampedPos;
+        }
         drag.snappedHold = null;
         drag.canGrab = false;
         drag.estimatedLoad = undefined;
@@ -2916,6 +3229,42 @@ export class ClimbingEngine {
       this.pointerDownPos &&
       this.peekPointerId === input.pointerId
     ) {
+      const pendingRel = this.pendingRelativeLimb;
+      if (pendingRel && pendingRel.pointerId === input.pointerId && !this.isReadingRoute) {
+        const relDx = input.x - pendingRel.startX;
+        const relDy = input.y - pendingRel.startY;
+        if (Math.hypot(relDx, relDy) > 10) {
+          this.pendingRelativeLimb = null;
+          this.peekPointerId = null;
+          this.pointerDownPos = null;
+          this.isDraggingPeek = false;
+          this.explicitControlNode = null;
+
+          const relLimb = climber.limbs[pendingRel.limbId];
+          relLimb.isDragging = true;
+          this.activeLimbDrag = {
+            limbId: pendingRel.limbId,
+            pointerId: input.pointerId,
+            isTouch: pendingRel.isTouch,
+            isRelativePad: true,
+            limbStartWorldPos: { x: relLimb.pos.x, y: relLimb.pos.y },
+            originHoldId: relLimb.holdId,
+            startWorldPos: pendingRel.startWorldPos,
+            targetPos: { x: relLimb.pos.x, y: relLimb.pos.y },
+            rawFingerWorldPos: pendingRel.startWorldPos,
+            aimWorldPos: { x: relLimb.pos.x, y: relLimb.pos.y },
+            snappedHold: null,
+            canGrab: false,
+            failReason: null,
+            hasMovedOut: false,
+          };
+          soundEngine.playLimbTick();
+          triggerHapticPreset('tick');
+          this.onPointerMove(input);
+          return;
+        }
+      }
+
       const dy = input.y - this.pointerDownPos.y;
       const dx = input.x - this.pointerDownPos.x;
       if (this.isDraggingPeek || Math.hypot(dx, dy) > 14) {
@@ -2926,6 +3275,9 @@ export class ClimbingEngine {
           this.peekOffsetY = this.clampPeekOffset(this.peekOffsetY - dy / zoom);
         }
         this.pointerDownPos = { x: input.x, y: input.y };
+        return;
+      }
+      if (input.isTouch && !this.isReadingRoute) {
         return;
       }
     }
@@ -2990,22 +3342,43 @@ export class ClimbingEngine {
       this.activeLimbDrag = null;
       climber.limbs[drag.limbId].isDragging = false;
       this.activeDragReason = null;
+      this.mobileSnapLock = null;
 
       const activeCharge = this.dynoCharge;
       this.dynoCharge = null;
 
-      if (
-        activeCharge &&
-        activeCharge.pointerId === input.pointerId &&
-        activeCharge.progress >= DYNO_MIN_RELEASE_PROGRESS &&
-        activeCharge.limbId === drag.limbId &&
+      const nowReleaseMs = platformNowMs();
+      const rescuedTouchDynoCharge: DynoChargeState | null =
+        !activeCharge &&
+        drag.isTouch &&
         drag.hasMovedOut &&
-        drag.snappedHold?.id === activeCharge.hold.id
+        drag.lastReadyDynoHold &&
+        !drag.lastReadyDynoHold.broken &&
+        typeof drag.lastReadyDynoAtMs === 'number' &&
+        nowReleaseMs - drag.lastReadyDynoAtMs <= 240 &&
+        isValidHandDynoTarget(climber, this.holdsMap, drag.limbId, drag.lastReadyDynoHold)
+          ? {
+              hold: drag.lastReadyDynoHold,
+              limbId: drag.limbId,
+              progress: 1,
+              dwellSec: DYNO_DWELL_DELAY_SEC,
+              pointerId: input.pointerId,
+            }
+          : null;
+      const launchCharge = activeCharge ?? rescuedTouchDynoCharge;
+
+      if (
+        launchCharge &&
+        launchCharge.pointerId === input.pointerId &&
+        launchCharge.progress >= DYNO_MIN_RELEASE_PROGRESS &&
+        launchCharge.limbId === drag.limbId &&
+        drag.hasMovedOut &&
+        (drag.snappedHold?.id === launchCharge.hold.id || rescuedTouchDynoCharge !== null)
       ) {
         this.lastLimbTap = null;
-        this.attemptGrabHold(drag.limbId, activeCharge.hold, {
+        this.attemptGrabHold(drag.limbId, launchCharge.hold, {
           isDyno: true,
-          dynoCharge: activeCharge,
+          dynoCharge: launchCharge,
         });
         this.selectLimb(null);
         this.hoverInfo = null;
@@ -3016,6 +3389,7 @@ export class ClimbingEngine {
         const limb = climber.limbs[drag.limbId];
         const nowMs = platformNowMs();
         if (
+          !drag.isTouch &&
           limb.holdId !== null &&
           this.lastLimbTap?.limbId === drag.limbId &&
           nowMs - this.lastLimbTap.time <= 360
@@ -3026,12 +3400,29 @@ export class ClimbingEngine {
           this.hoverInfo = null;
           return;
         }
-        this.lastLimbTap = limb.holdId !== null ? { limbId: drag.limbId, time: nowMs } : null;
+        this.lastLimbTap =
+          !drag.isTouch && limb.holdId !== null ? { limbId: drag.limbId, time: nowMs } : null;
         return;
       }
 
       this.lastLimbTap = null;
       const releasedLimb = climber.limbs[drag.limbId];
+      const restoreOriginHold = (): boolean => {
+        const restoreId = releasedLimb.holdId ?? drag.originHoldId;
+        if (!restoreId) return false;
+        const keptHold = this.holdsMap.get(restoreId);
+        if (!keptHold || keptHold.broken) {
+          if (releasedLimb.holdId === restoreId) {
+            releasedLimb.holdId = null;
+          }
+          return false;
+        }
+        releasedLimb.holdId = restoreId;
+        releasedLimb.startPos = { x: releasedLimb.pos.x, y: releasedLimb.pos.y };
+        releasedLimb.targetPos = { x: keptHold.x, y: keptHold.y };
+        releasedLimb.reachT = 0.18;
+        return true;
+      };
       const releaseSnapRadius = this.getHitMetrics(Boolean(drag.isTouch)).holdSnapRadius;
       const resolvedReleaseHold = resolveTouchReleaseHold({
         drag,
@@ -3044,21 +3435,18 @@ export class ClimbingEngine {
       });
       if (resolvedReleaseHold) {
         const grabbed = this.attemptGrabHold(drag.limbId, resolvedReleaseHold);
-        if (!grabbed && releasedLimb.holdId) {
-          const keptHold = this.holdsMap.get(releasedLimb.holdId);
-          if (keptHold && !keptHold.broken) {
-            releasedLimb.pos = { x: keptHold.x, y: keptHold.y };
-            releasedLimb.targetPos = { x: keptHold.x, y: keptHold.y };
-            releasedLimb.reachT = 1;
+        if (!grabbed && (releasedLimb.holdId || (drag.isTouch && drag.originHoldId !== null))) {
+          restoreOriginHold();
+        }
+      } else if (drag.isTouch) {
+        if (releasedLimb.holdId || drag.originHoldId !== null) {
+          if (restoreOriginHold()) {
+            soundEngine.playLimbTick();
+            triggerHapticPreset('tick');
           }
         }
       } else if (releasedLimb.holdId) {
-        const keptHold = this.holdsMap.get(releasedLimb.holdId);
-        if (keptHold && !keptHold.broken) {
-          releasedLimb.pos = { x: keptHold.x, y: keptHold.y };
-          releasedLimb.targetPos = { x: keptHold.x, y: keptHold.y };
-          releasedLimb.reachT = 1;
-        }
+        restoreOriginHold();
       } else if (drag.originHoldId !== null) {
         soundEngine.playLimbTick();
         triggerHapticPreset('tick');
@@ -3073,6 +3461,9 @@ export class ClimbingEngine {
 
     if (this.peekPointerId !== input.pointerId) return;
     this.peekPointerId = null;
+    if (this.pendingRelativeLimb?.pointerId === input.pointerId) {
+      this.pendingRelativeLimb = null;
+    }
 
     if (this.phase !== 'PLAYING' || input.button === 2) {
       this.pointerDownPos = null;
@@ -3127,6 +3518,11 @@ export class ClimbingEngine {
 
     if (info?.hold) {
       this.executeGrabOnHover(info);
+    } else {
+      this.pendingTapHold = null;
+      if (!this.isReadingRoute && this.lockedLimb !== null) {
+        this.selectLimb(null);
+      }
     }
 
     if (input.isTouch && !this.isReadingRoute) {
@@ -3143,19 +3539,26 @@ export class ClimbingEngine {
       this.pelvisControlLocked = false;
       this.selectedControlNode = this.lockedLimb;
     }
+    if (this.pendingRelativeLimb?.pointerId === pointerId) {
+      this.pendingRelativeLimb = null;
+    }
     if (this.activeLimbDrag?.pointerId === pointerId) {
-      const cancelledLimb = this.climber.limbs[this.activeLimbDrag.limbId];
+      const drag = this.activeLimbDrag;
+      const cancelledLimb = this.climber.limbs[drag.limbId];
       cancelledLimb.isDragging = false;
-      if (cancelledLimb.holdId) {
-        const keptHold = this.holdsMap.get(cancelledLimb.holdId);
+      const restoreId = cancelledLimb.holdId ?? (drag.isTouch ? drag.originHoldId : null);
+      if (restoreId) {
+        const keptHold = this.holdsMap.get(restoreId);
         if (keptHold && !keptHold.broken) {
-          cancelledLimb.pos = { x: keptHold.x, y: keptHold.y };
+          cancelledLimb.holdId = restoreId;
+          cancelledLimb.startPos = { x: cancelledLimb.pos.x, y: cancelledLimb.pos.y };
           cancelledLimb.targetPos = { x: keptHold.x, y: keptHold.y };
-          cancelledLimb.reachT = 1;
+          cancelledLimb.reachT = 0.18;
         }
       }
       this.activeLimbDrag = null;
       this.activeDragReason = null;
+      this.mobileSnapLock = null;
       this.hoverInfo = null;
     }
     if (this.peekPointerId === pointerId) {
@@ -3738,7 +4141,7 @@ export class ClimbingEngine {
           const charge = this.dynoCharge;
           const curDrag = this.activeLimbDrag;
           const dynoDriftLimit = curDrag?.isTouch
-            ? Math.max(DYNO_AIM_DRIFT_LIMIT_PX, 62)
+            ? Math.max(DYNO_AIM_DRIFT_LIMIT_PX, 84)
             : DYNO_AIM_DRIFT_LIMIT_PX;
           const chargeValid =
             !this.isDraggingPeek &&
@@ -3779,10 +4182,16 @@ export class ClimbingEngine {
                   soundEngine.playDynoChargeTick(charge.progress, pan);
                 }
               }
-              if (charge.progress >= DYNO_MIN_RELEASE_PROGRESS && !this.dynoFullNotified) {
-                this.dynoFullNotified = true;
-                soundEngine.playDynoReady();
-                triggerHapticPreset('dynoReady');
+              if (charge.progress >= DYNO_MIN_RELEASE_PROGRESS) {
+                if (curDrag.isTouch) {
+                  curDrag.lastReadyDynoHold = charge.hold;
+                  curDrag.lastReadyDynoAtMs = platformNowMs();
+                }
+                if (!this.dynoFullNotified) {
+                  this.dynoFullNotified = true;
+                  soundEngine.playDynoReady();
+                  triggerHapticPreset('dynoReady');
+                }
               }
             }
           }
@@ -3871,6 +4280,55 @@ export class ClimbingEngine {
             this.breathAcc = Math.min(this.breathAcc, 1.1);
           }
         }
+
+        const failUnprotectedFall = (customReason?: string) => {
+          climber.isFalling = false;
+          climber.ropeCatch = null;
+          climber.torsoVel = { x: 0, y: 0 };
+          climber.isStemming = false;
+          climber.isShakingOut = false;
+          climber.dynoFlight = null;
+          (['leftHand', 'rightHand', 'leftFoot', 'rightFoot'] as LimbId[]).forEach((id) => {
+            const l = climber.limbs[id];
+            l.holdId = null;
+            l.isDragging = false;
+            l.reachT = 1;
+            l.jitter = { x: 0, y: 0 };
+          });
+          const prevFatalHealth = climber.health;
+          climber.health = 0;
+          this.attemptMinHealth = 0;
+          if (prevFatalHealth > 0) {
+            const rx = Math.round(
+              this.fallStartPos.y < -8 ? this.fallStartPos.x : climber.torsoPos.x
+            );
+            const ry = Math.round(
+              this.fallStartPos.y < -8 ? this.fallStartPos.y : climber.torsoPos.y
+            );
+            this.attemptHealthDrops.push({
+              x: rx,
+              y: ry,
+              altitudeM: Number(Math.max(0, -ry / PIXELS_PER_METER).toFixed(1)),
+              healthLost: Math.round(prevFatalHealth),
+              healthAfter: 0,
+              staminaAfter: Math.round(climber.stamina),
+              kind: 'fall_fatal',
+              label: `无保护坠落 -${Math.round(prevFatalHealth)}体`,
+            });
+          }
+          cam.shake = 12;
+          soundEngine.playRopeCatch();
+          triggerHapticPreset('ropeCatch');
+          const fallDiag =
+            customReason ??
+            (this.selectedLoadout === 'free-solo'
+              ? `${this.lastSlipNote ?? '脱手失去支撑'}；徒手攀登无岩钉保护，脱手后直接失败`
+              : `${this.lastSlipNote ?? '脱手失去支撑'}；无岩钉保护，脱手后直接坠落失败`);
+          this.fallDiagnosis = fallDiag;
+          this.recordCurrentAttempt('FALLEN', fallDiag);
+          this.phase = 'FALLEN';
+          this.showBanner('无岩钉保护 · 脱手直接失败！', 1800);
+        };
 
         if (!climber.isFalling) {
           this.fallStartY = climber.torsoPos.y;
@@ -4184,48 +4642,61 @@ export class ClimbingEngine {
             if (!this.lastSlipNote) {
               this.lastSlipNote = '支撑点少于 2 个，失去平衡脱壁坠落';
             }
-            this.showBanner('失去支撑 · 坠落中！', 1600);
-          }
-
-          if (!this.activeLimbDrag && !this.activePelvisDrag) {
-            this.stallTimer += dt;
-          } else {
-            this.stallTimer = 0;
-          }
-          this.hintEvalAcc += dt;
-          if (this.hintEvalAcc >= 0.6) {
-            this.hintEvalAcc = 0;
-            const cooldownOk = this.stats.elapsedSec - this.lastHintElapsed >= 18;
-            if (!this.tutorial.active && cooldownOk) {
-              const fails = this.failSpotsByRoute[world.route.id] ?? [];
-              const nearbyFails = fails.filter(
-                (fy) => Math.abs(fy - climber.torsoPos.y) < 95
-              ).length;
-              const failBand = Math.round(climber.torsoPos.y / 90);
-              const bin = world.difficultyProfile.find((b) => altM >= b.startM && altM <= b.endM);
-              const isCruxEntry =
-                !!bin &&
-                ((world.route.tier >= 5 && bin.difficulty >= 68) ||
-                  (world.route.tier >= 7 && bin.difficulty >= 60)) &&
-                !this.cruxWarnedBins.has(bin.index);
-
-              const shouldHintStall = this.stallTimer >= 12.5;
-              const shouldHintFail = nearbyFails >= 2 && !this.warnedFailBands.has(failBand);
-
-              if (shouldHintStall || shouldHintFail || isCruxEntry) {
-                if (shouldHintFail) this.warnedFailBands.add(failBand);
-                if (isCruxEntry && bin) this.cruxWarnedBins.add(bin.index);
-                this.stallTimer = 0;
-                this.showTacticalHint(
-                  pickTacticalHint(climber, world, weather, this.pitons, this.reachableIds)
-                );
-              }
+            const isFreeSoloRun = this.selectedLoadout === 'free-solo';
+            const protectedByPiton = hasProtectivePiton(
+              this.pitons,
+              this.fallStartPos.x,
+              this.fallStartPos.y,
+              isFreeSoloRun
+            );
+            if (!protectedByPiton) {
+              failUnprotectedFall();
+            } else {
+              this.showBanner('失去支撑 · 坠落中！', 1600);
             }
           }
 
-          const summitLedge = world.ledges.find((l) => l.isSummit);
-          if (summitLedge && climber.torsoPos.y <= summitLedge.y - 6) {
-            this.triggerSummit();
+          if (this.phase === 'PLAYING') {
+            if (!this.activeLimbDrag && !this.activePelvisDrag) {
+              this.stallTimer += dt;
+            } else {
+              this.stallTimer = 0;
+            }
+            this.hintEvalAcc += dt;
+            if (this.hintEvalAcc >= 0.6) {
+              this.hintEvalAcc = 0;
+              const cooldownOk = this.stats.elapsedSec - this.lastHintElapsed >= 18;
+              if (!this.tutorial.active && cooldownOk) {
+                const fails = this.failSpotsByRoute[world.route.id] ?? [];
+                const nearbyFails = fails.filter(
+                  (fy) => Math.abs(fy - climber.torsoPos.y) < 95
+                ).length;
+                const failBand = Math.round(climber.torsoPos.y / 90);
+                const bin = world.difficultyProfile.find((b) => altM >= b.startM && altM <= b.endM);
+                const isCruxEntry =
+                  !!bin &&
+                  ((world.route.tier >= 5 && bin.difficulty >= 68) ||
+                    (world.route.tier >= 7 && bin.difficulty >= 60)) &&
+                  !this.cruxWarnedBins.has(bin.index);
+
+                const shouldHintStall = this.stallTimer >= 12.5;
+                const shouldHintFail = nearbyFails >= 2 && !this.warnedFailBands.has(failBand);
+
+                if (shouldHintStall || shouldHintFail || isCruxEntry) {
+                  if (shouldHintFail) this.warnedFailBands.add(failBand);
+                  if (isCruxEntry && bin) this.cruxWarnedBins.add(bin.index);
+                  this.stallTimer = 0;
+                  this.showTacticalHint(
+                    pickTacticalHint(climber, world, weather, this.pitons, this.reachableIds)
+                  );
+                }
+              }
+            }
+
+            const summitLedge = world.ledges.find((l) => l.isSummit);
+            if (summitLedge && climber.torsoPos.y <= summitLedge.y - 6) {
+              this.triggerSummit();
+            }
           }
         } else {
           // Falling & damped rope catch arrest pendulum
@@ -4266,6 +4737,18 @@ export class ClimbingEngine {
                   cam.shake = 10;
                   this.spawnParticles(catchingPiton.x, catchingPiton.y, 14, 'spark', '#D97706', 110);
                   this.lastSlipNote = `${this.lastSlipNote ? `${this.lastSlipNote}；` : ''}下坠后依赖的锈蚀旧岩钉崩断`;
+                  const hasBackupPiton = hasProtectivePiton(
+                    this.pitons,
+                    climber.torsoPos.x,
+                    this.fallStartY,
+                    this.selectedLoadout === 'free-solo'
+                  );
+                  if (!hasBackupPiton) {
+                    failUnprotectedFall(
+                      `${this.lastSlipNote}；无备用岩钉保护，直接坠落失败`
+                    );
+                    break;
+                  }
                   this.showBanner('锈蚀旧岩钉崩断！继续下坠！', 1800);
                 } else {
                   const wasRusty = !!catchingPiton.isRusty;
@@ -4331,41 +4814,17 @@ export class ClimbingEngine {
                     2000
                   );
                 }
-              } else if (climber.torsoPos.y > 0 || fallDist > 280) {
-                climber.isFalling = false;
-                climber.ropeCatch = null;
-                climber.torsoVel = { x: 0, y: 0 };
-                const prevFatalHealth = climber.health;
-                climber.health = 0;
-                this.attemptMinHealth = 0;
-                if (prevFatalHealth > 0) {
-                  const rx = Math.round(
-                    this.fallStartPos.y < -8 ? this.fallStartPos.x : climber.torsoPos.x
-                  );
-                  const ry = Math.round(
-                    this.fallStartPos.y < -8 ? this.fallStartPos.y : climber.torsoPos.y
-                  );
-                  this.attemptHealthDrops.push({
-                    x: rx,
-                    y: ry,
-                    altitudeM: Number(Math.max(0, -ry / PIXELS_PER_METER).toFixed(1)),
-                    healthLost: Math.round(prevFatalHealth),
-                    healthAfter: 0,
-                    staminaAfter: Math.round(climber.stamina),
-                    kind: 'fall_fatal',
-                    label: `重坠 -${Math.round(prevFatalHealth)}体`,
-                  });
-                }
-                cam.shake = 12;
-                soundEngine.playRopeCatch();
-                triggerHapticPreset('ropeCatch');
-                const fallDiag =
+              } else if (
+                !hasProtectivePiton(
+                  this.pitons,
+                  climber.torsoPos.x,
+                  this.fallStartY,
                   this.selectedLoadout === 'free-solo'
-                    ? `${this.lastSlipNote ?? '高处失去支撑'}；徒手攀登无绳索与岩钉保护，只能从头重攀`
-                    : `${this.lastSlipNote ?? '高处失去支撑'}，且上方及横向范围内缺少已固定的岩钉保护`;
-                this.fallDiagnosis = fallDiag;
-                this.recordCurrentAttempt('FALLEN', fallDiag);
-                this.phase = 'FALLEN';
+                ) ||
+                climber.torsoPos.y > 0 ||
+                fallDist > 280
+              ) {
+                failUnprotectedFall();
                 break;
               }
             }
@@ -4544,6 +5003,29 @@ export class ClimbingEngine {
           }
         }
         this.lastSafeTorsoVelY = Number.isFinite(climber.torsoVel.y) ? climber.torsoVel.y : 0;
+      }
+
+      // Smooth per-frame magnetic limb settle while holding a snapped mobile drag
+      const liveDrag = this.activeLimbDrag;
+      if (
+        liveDrag &&
+        liveDrag.isTouch &&
+        liveDrag.canGrab &&
+        liveDrag.snappedHold &&
+        !liveDrag.snappedHold.broken &&
+        !climber.isFalling &&
+        !climber.dynoFlight
+      ) {
+        const dragLimb = climber.limbs[liveDrag.limbId];
+        const snappedGoal = clampLimbTarget(climber, liveDrag.limbId, {
+          x: liveDrag.snappedHold.x,
+          y: liveDrag.snappedHold.y,
+        }).clampedPos;
+        const settleAlpha = Math.min(1, dt * 20);
+        dragLimb.pos = {
+          x: dragLimb.pos.x + (snappedGoal.x - dragLimb.pos.x) * settleAlpha,
+          y: dragLimb.pos.y + (snappedGoal.y - dragLimb.pos.y) * settleAlpha,
+        };
       }
 
       if (!this.introActive) {
@@ -4744,6 +5226,10 @@ export class ClimbingEngine {
       pelvisControlLocked: this.pelvisControlLocked,
       controlHandles: frameControlHandles,
       isFreeSolo: this.selectedLoadout === 'free-solo',
+      pendingTapHoldId:
+        this.pendingTapHold && platformNowMs() <= this.pendingTapHold.expiresAtMs
+          ? this.pendingTapHold.hold.id
+          : null,
     });
     ctx.restore();
   }

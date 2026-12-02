@@ -11,20 +11,49 @@ import { preloadArtPackForRoute } from '../visual/artPackAssets';
 import { getWxApi } from './wxTypes';
 
 /**
- * WeChat Mini Game Web-Asset-Reuse & Subpackage/CDN Loader.
+ * WeChat Mini Game Category-Based Subpackage & CDN Art Loader.
+ *
+ * 8 Official Category Subpackages (aligned 1:1 with docs/FINAL_ART_ASSET_DELIVERY_SPEC.md):
+ *  1. `artpack_granite`         — Module 4 & 5: snow-ridge-granite walls + 10 holds
+ *  2. `artpack_ice`             — Module 4 & 5: frost-crown-ice walls + 10 holds
+ *  3. `artpack_ridge_slate`     — Module 4 & 5: ridge-alpine & slate-cliff walls/holds + shared overlays/specials
+ *  4. `artpack_summits`         — Module 9 + Splash: 11 per-route wide summit paintings + alpine splash poster
+ *  5. `artpack_character`       — Module 1 & 2: 4 back-standing character previews + climbing limb sprites
+ *  6. `artpack_badges_ui`       — Module 3 & 7: 11 route enamel medallions + UI chrome/loadout/HUD/rating stamps
+ *  7. `artpack_props_vfx`       — Module 6 & 8: 8 world interactive props + 25 weather/climbing/ambient VFX
+ *  8. `artpack_route_overrides` — Module 9: per-route bespoke startLedge/climbingWall/summitNear/holds/vfx
  *
  * Strategy:
  * - Main package (`wechat-minigame/game.js`) bundles ZERO large PNG/JPG images (< 0.6 MB, limit 4 MB).
- * - Existing Web-generated art assets are synced automatically by `npm run build:wx` into 3 official
- *   WeChat subpackages (`artpack_granite`, `artpack_ice`, `artpack_summits`), reusing 100% of the
- *   Web biome wall plates, 20 semantic hold sprites, and 11 per-route wide mountain paintings.
- * - Future third-party deliveries using the exact same Web `ArtAssetManifest` schema (character previews,
- *   11 custom badge PNGs, loadout/HUD icons, rating stamps, world props, VFX) hot-swap automatically
- *   via either WeChat subpackages or an optional HTTPS CDN manifest (`configureCdnBaseUrl`).
+ * - Every category subpackage loads lazily by lifecycle stage without blocking frame 1.
+ * - Any asset not yet delivered falls back seamlessly to procedural Cairn Ligne Claire vector rendering.
  */
+
+export type WeChatArtSubpackageName =
+  | 'artpack_granite'
+  | 'artpack_ice'
+  | 'artpack_ridge_slate'
+  | 'artpack_summits'
+  | 'artpack_character'
+  | 'artpack_badges_ui'
+  | 'artpack_props_vfx'
+  | 'artpack_route_overrides';
+
+export const WECHAT_ART_SUBPACKAGES: readonly WeChatArtSubpackageName[] = [
+  'artpack_granite',
+  'artpack_ice',
+  'artpack_ridge_slate',
+  'artpack_summits',
+  'artpack_character',
+  'artpack_badges_ui',
+  'artpack_props_vfx',
+  'artpack_route_overrides',
+] as const;
 
 const loadedSubpackages = new Set<string>();
 const pendingSubpackages = new Map<string, Promise<boolean>>();
+const subpackageProgress = new Map<string, number>();
+const subpackageProgressListeners = new Map<string, Set<(ratio01: number) => void>>();
 
 let remoteCdnBaseUrl = '';
 let remoteManifestLoaded = false;
@@ -32,6 +61,7 @@ let remoteManifestLoaded = false;
 interface CachedUiImageEntry {
   status: 'loading' | 'ready' | 'error';
   img: PlatformImageLike | null;
+  waiters?: Set<(ok: boolean) => void>;
 }
 
 const uiImageCache = new Map<string, CachedUiImageEntry>();
@@ -45,9 +75,22 @@ AssetRegistry.subscribe(() => {
   });
 });
 
+function settleUiImageWaiters(entry: CachedUiImageEntry, ok: boolean): void {
+  if (!entry.waiters || entry.waiters.size === 0) return;
+  const list = Array.from(entry.waiters);
+  entry.waiters.clear();
+  for (const cb of list) {
+    try {
+      cb(ok);
+    } catch {
+      // Ignore waiter errors
+    }
+  }
+}
+
 /**
  * Synchronous-check / async-load Canvas image helper for WeChat UI slots
- * (Route Detail panorama banners, custom PNG badges, character previews, loadout/HUD icons, rating stamps).
+ * (Splash poster, Route Detail panorama banners, custom PNG badges, character previews, loadout/HUD icons, rating stamps).
  * Returns the decoded image immediately once ready, or `null` while loading/unavailable so
  * callers seamlessly render 1:1 vector artwork with zero blank frames.
  */
@@ -64,35 +107,78 @@ export function getWeChatUiImage(url: string | null | undefined): PlatformImageL
   }
 
   const normalizedUrl = url.startsWith('/subpackages/') ? url.slice(1) : url;
-  const entry: CachedUiImageEntry = { status: 'loading', img: null };
+  const entry: CachedUiImageEntry = { status: 'loading', img: null, waiters: new Set() };
   uiImageCache.set(url, entry);
 
   const img = createPlatformImage();
   if (!img) {
     entry.status = 'error';
+    settleUiImageWaiters(entry, false);
     return null;
   }
   // Keep strong reference while decoding so WeChat native GC cannot collect the in-flight image
   entry.img = img;
 
-  img.onload = () => {
+  const handleLoaded = () => {
+    if (entry.status !== 'loading') return;
     if (getImageLikeWidth(img) > 0 && getImageLikeHeight(img) > 0) {
       entry.status = 'ready';
       entry.img = img;
+      settleUiImageWaiters(entry, true);
     } else {
       entry.status = 'error';
       entry.img = null;
+      settleUiImageWaiters(entry, false);
     }
   };
+
+  img.onload = handleLoaded;
   img.onerror = (err) => {
+    if (entry.status !== 'loading') return;
     entry.status = 'error';
     entry.img = null;
     if (typeof console !== 'undefined' && typeof console.warn === 'function') {
       console.warn('[WeChatArt] UI image decode failed:', normalizedUrl, err);
     }
+    settleUiImageWaiters(entry, false);
   };
   img.src = normalizedUrl;
-  return null;
+  if (img.complete && getImageLikeWidth(img) > 0) {
+    handleLoaded();
+  }
+  return entry.status === 'ready' ? entry.img : null;
+}
+
+/**
+ * Promise-based UI image preloader that populates the exact `uiImageCache` used by
+ * `getWeChatUiImage`, with a per-asset anti-hang timeout.
+ */
+export function preloadWeChatUiImage(
+  url: string | null | undefined,
+  timeoutMs = 4500
+): Promise<boolean> {
+  if (!url || !url.trim()) return Promise.resolve(false);
+  const immediate = getWeChatUiImage(url);
+  if (immediate) return Promise.resolve(true);
+
+  const entry = uiImageCache.get(url);
+  if (!entry) return Promise.resolve(false);
+  if (entry.status === 'ready') return Promise.resolve(true);
+  if (entry.status === 'error') return Promise.resolve(false);
+
+  return new Promise<boolean>((resolve) => {
+    let done = false;
+    const finish = (ok: boolean) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      entry.waiters?.delete(finish);
+      resolve(ok);
+    };
+    const timer = setTimeout(() => finish(false), Math.max(200, timeoutMs));
+    if (!entry.waiters) entry.waiters = new Set();
+    entry.waiters.add(finish);
+  });
 }
 
 export interface WeChatSubpackageArtHook {
@@ -122,35 +208,90 @@ export function configureCdnBaseUrl(baseUrl: string): void {
   remoteCdnBaseUrl = baseUrl.replace(/\/+$/, '');
 }
 
-export function loadWeChatSubpackage(name: string): Promise<boolean> {
-  if (loadedSubpackages.has(name)) return Promise.resolve(true);
+export function getLoadedWeChatSubpackages(): ReadonlySet<string> {
+  return loadedSubpackages;
+}
+
+function emitSubpackageProgress(name: string, ratio01: number): void {
+  const clamped = Math.max(0, Math.min(1, ratio01));
+  const prev = subpackageProgress.get(name) ?? 0;
+  const next = Math.max(prev, clamped);
+  subpackageProgress.set(name, next);
+  const listeners = subpackageProgressListeners.get(name);
+  if (!listeners) return;
+  listeners.forEach((cb) => {
+    try {
+      cb(next);
+    } catch {
+      // Ignore listener errors
+    }
+  });
+}
+
+export function loadWeChatSubpackage(
+  name: WeChatArtSubpackageName | string,
+  onProgress?: (ratio01: number) => void
+): Promise<boolean> {
+  if (loadedSubpackages.has(name)) {
+    onProgress?.(1);
+    return Promise.resolve(true);
+  }
+
+  if (onProgress) {
+    let set = subpackageProgressListeners.get(name);
+    if (!set) {
+      set = new Set();
+      subpackageProgressListeners.set(name, set);
+    }
+    set.add(onProgress);
+    const current = subpackageProgress.get(name);
+    if (typeof current === 'number' && current > 0) {
+      onProgress(current);
+    }
+  }
+
   const existing = pendingSubpackages.get(name);
   if (existing) return existing;
 
   const wx = getWxApi();
   if (!wx || typeof wx.loadSubpackage !== 'function') {
+    emitSubpackageProgress(name, 1);
+    subpackageProgressListeners.delete(name);
     return Promise.resolve(false);
   }
 
   const promise = new Promise<boolean>((resolve) => {
     try {
-      wx.loadSubpackage?.({
+      const task = wx.loadSubpackage?.({
         name,
         success: () => {
           loadedSubpackages.add(name);
           pendingSubpackages.delete(name);
+          emitSubpackageProgress(name, 1);
+          subpackageProgressListeners.delete(name);
           resolve(true);
         },
         fail: (err) => {
           pendingSubpackages.delete(name);
+          emitSubpackageProgress(name, 1);
+          subpackageProgressListeners.delete(name);
           if (typeof console !== 'undefined' && typeof console.warn === 'function') {
             console.warn('[WeChatArt] loadSubpackage failed:', name, err);
           }
           resolve(false);
         },
       });
+      if (task && typeof task.onProgressUpdate === 'function') {
+        task.onProgressUpdate((res) => {
+          if (res && typeof res.progress === 'number' && Number.isFinite(res.progress)) {
+            emitSubpackageProgress(name, res.progress / 100);
+          }
+        });
+      }
     } catch (err) {
       pendingSubpackages.delete(name);
+      emitSubpackageProgress(name, 1);
+      subpackageProgressListeners.delete(name);
       if (typeof console !== 'undefined' && typeof console.warn === 'function') {
         console.warn('[WeChatArt] loadSubpackage threw:', name, err);
       }
@@ -198,8 +339,60 @@ export function loadRemoteArtManifest(manifestUrl?: string): Promise<boolean> {
   });
 }
 
+async function loadSubpackageGroupWithProgress(
+  names: readonly WeChatArtSubpackageName[],
+  onProgress?: (ratio01: number) => void
+): Promise<void> {
+  if (names.length === 0) {
+    onProgress?.(1);
+    return;
+  }
+  const perPkg = new Array<number>(names.length).fill(0);
+  const report = () => {
+    if (!onProgress) return;
+    let sum = 0;
+    for (let i = 0; i < perPkg.length; i++) sum += perPkg[i];
+    onProgress(sum / perPkg.length);
+  };
+  await Promise.all(
+    names.map((name, idx) =>
+      loadWeChatSubpackage(name, (r) => {
+        perPkg[idx] = Math.max(perPkg[idx], r);
+        report();
+      }).then(() => {
+        perPkg[idx] = 1;
+        report();
+      })
+    )
+  );
+}
+
 /**
- * Loads the 11 per-route wide mountain paintings subpackage for Route Detail banners & Summit panoramas.
+ * Cold-boot hydration during Splash Screen:
+ * Downloads Splash alpine poster + 11 wide summit banners (`artpack_summits`),
+ * Route badges / UI kit (`artpack_badges_ui`), character previews (`artpack_character`),
+ * and the default granite cliff (`artpack_granite`) with aggregated download progress.
+ */
+export async function hydrateWeChatBootArt(
+  onProgress?: (ratio01: number) => void
+): Promise<void> {
+  const bootPackages: WeChatArtSubpackageName[] = [
+    'artpack_summits',
+    'artpack_badges_ui',
+    'artpack_character',
+    'artpack_granite',
+  ];
+  await loadSubpackageGroupWithProgress(bootPackages, (r) => {
+    onProgress?.(remoteCdnBaseUrl && !remoteManifestLoaded ? r * 0.92 : r);
+  });
+  if (remoteCdnBaseUrl && !remoteManifestLoaded) {
+    await loadRemoteArtManifest();
+  }
+  onProgress?.(1);
+}
+
+/**
+ * Loads the 11 per-route wide mountain paintings + splash poster subpackage.
  */
 export async function hydrateWeChatSummitArt(): Promise<void> {
   await loadWeChatSubpackage('artpack_summits');
@@ -209,32 +402,85 @@ export async function hydrateWeChatSummitArt(): Promise<void> {
 }
 
 /**
- * Non-blocking background preload of the default granite wall/hold subpackage
- * so the live climbing wall behind the Title Hub also renders painted rock plates.
+ * Loads character back-standing previews & skeletal limb skins (`artpack_character`).
+ * Triggered when entering the Character Setup tab or starting a climb.
+ */
+export async function hydrateWeChatCharacterArt(): Promise<void> {
+  await loadWeChatSubpackage('artpack_character');
+}
+
+/**
+ * Non-blocking background preload of the default granite wall/hold subpackage.
  */
 export async function hydrateWeChatDefaultWallArt(): Promise<void> {
   await loadWeChatSubpackage('artpack_granite');
 }
 
 /**
- * On-demand route art pack hydration:
- * Loads the matching biome wall/hold subpackage (`artpack_ice` for glacial/stormbreak routes,
- * `artpack_granite` for granite/ridge/slate routes) plus `artpack_summits` without blocking climb start.
+ * Resolves which biome wall/hold subpackages are needed for a given route.
  */
-export async function hydrateWeChatRouteArt(route: RouteConfig): Promise<void> {
+export function resolveWeChatBiomeSubpackages(route: RouteConfig): WeChatArtSubpackageName[] {
   const isIceBiome =
     route.palette === 'glacial' ||
     route.id === 'master-1' ||
     route.id === 'master-2';
-  const biomeSubpkg = isIceBiome ? 'artpack_ice' : 'artpack_granite';
+  if (isIceBiome) {
+    return ['artpack_ice', 'artpack_ridge_slate'];
+  }
+  if (route.palette === 'ridge' || route.palette === 'slate') {
+    return ['artpack_granite', 'artpack_ridge_slate'];
+  }
+  return ['artpack_granite', 'artpack_ridge_slate'];
+}
 
-  await Promise.all([
-    loadWeChatSubpackage(biomeSubpkg),
-    loadWeChatSubpackage('artpack_summits'),
-  ]);
+export function getRequiredWeChatSubpackagesForRoute(route: RouteConfig): WeChatArtSubpackageName[] {
+  const biomeSubpkgs = resolveWeChatBiomeSubpackages(route);
+  return [
+    biomeSubpkgs[0],
+    'artpack_summits',
+    'artpack_badges_ui',
+    'artpack_character',
+    'artpack_props_vfx',
+    'artpack_ridge_slate',
+    'artpack_route_overrides',
+  ];
+}
+
+export function areWeChatRouteSubpackagesLoaded(route: RouteConfig): boolean {
+  const wx = getWxApi();
+  if (!wx || typeof wx.loadSubpackage !== 'function') {
+    return true;
+  }
+  const required = getRequiredWeChatSubpackagesForRoute(route);
+  return required.every((name) => loadedSubpackages.has(name));
+}
+
+/**
+ * On-demand route art pack hydration when starting a climb:
+ * Loads matching biome wall/hold subpackages, character sprites, world props/VFX,
+ * summit paintings, and any per-route bespoke overrides with live download progress.
+ */
+export async function hydrateWeChatRouteArt(
+  route: RouteConfig,
+  onProgress?: (ratio01: number) => void
+): Promise<void> {
+  const biomeSubpkgs = resolveWeChatBiomeSubpackages(route);
+  const phase1: WeChatArtSubpackageName[] = [
+    biomeSubpkgs[0],
+    'artpack_summits',
+    'artpack_badges_ui',
+    'artpack_character',
+    'artpack_props_vfx',
+  ];
+  const phase2: WeChatArtSubpackageName[] = ['artpack_ridge_slate', 'artpack_route_overrides'];
+
+  // Load base granite/ice first, then ridge_slate / overrides so bespoke packs cleanly override fallbacks
+  await loadSubpackageGroupWithProgress(phase1, (r) => onProgress?.(r * 0.72));
+  await loadSubpackageGroupWithProgress(phase2, (r) => onProgress?.(0.72 + r * 0.24));
 
   if (remoteCdnBaseUrl && !remoteManifestLoaded) {
     await loadRemoteArtManifest();
   }
   preloadArtPackForRoute(route);
+  onProgress?.(1);
 }

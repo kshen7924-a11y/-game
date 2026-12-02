@@ -127,6 +127,7 @@ export type UiHudIconKey =
 
 /** Complete UI chrome, backdrop, emblem, loadout & rating stamp art slots */
 export interface UiArtAssetMap {
+  splashPoster?: string;
   titleLogo?: string;
   parchmentTexture?: string;
   dailyBanner?: string;
